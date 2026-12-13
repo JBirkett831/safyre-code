@@ -7,3 +7,14 @@ window.safyre-code {
 }
 window.safyre-code.dark { background: #1e1e20; color: #eee; }
 window.safyre-code .start-title { font-size: 28px; font-weight: 600; }
+/* Editor tabs: code in the system monospace font; notes as soft beads. */
+window.safyre-code textview.safyre-editor { font-family: monospace; }
+window.safyre-code notebook.editor-tabs > header { background: transparent; border: none; }
+window.safyre-code .tab-note {
+  padding: 6px 12px; margin: 6px 8px 0 8px; border-radius: 999px;
+  background: rgba(240, 180, 60, 0.18);
+}
+window.safyre-code.dark .tab-note { background: rgba(240, 180, 60, 0.22); }
+window.safyre-code .tab-note button { border-radius: 999px; padding: 2px 12px; }
+window.safyre-code .find-bar { padding: 6px 8px; }
+window.safyre-code .find-bar entry, window.safyre-code .find-bar button { border-radius: 999px; }

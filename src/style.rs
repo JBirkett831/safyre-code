@@ -29,7 +29,7 @@ pub fn install(display: &gdk::Display) {
 /// Every window the app makes must go through this.
 pub fn adopt(window: &impl IsA<gtk::Widget>) {
     window.add_css_class("safyre-code");
-    set_dark_class(window.upcast_ref(), system_dark());
+    set_dark_class(window.upcast_ref(), is_dark());
 }
 
 fn set_dark_class(w: &gtk::Widget, dark: bool) {
@@ -42,7 +42,7 @@ fn set_dark_class(w: &gtk::Widget, dark: bool) {
 
 /// Whether the system asks for dark: GTK's prefer-dark or the colour scheme
 /// (adapted from SafNet's `watch_theme` in `src/chrome/mod.rs`).
-fn system_dark() -> bool {
+pub fn is_dark() -> bool {
     let Some(s) = gtk::Settings::default() else {
         return false;
     };
@@ -53,6 +53,21 @@ fn system_dark() -> bool {
     s.is_gtk_application_prefer_dark_theme() || scheme.as_deref() == Some("dark")
 }
 
+/// Runs `f(dark)` whenever the system switches light/dark (e.g. the editor
+/// swaps its colour scheme). Lives as long as the app.
+pub fn on_dark_change(f: impl Fn(bool) + 'static) {
+    let Some(settings) = gtk::Settings::default() else {
+        return;
+    };
+    let f = std::rc::Rc::new(f);
+    for prop in ["gtk-application-prefer-dark-theme", "gtk-interface-color-scheme"] {
+        if settings.find_property(prop).is_some() {
+            let f = f.clone();
+            settings.connect_notify_local(Some(prop), move |_, _| f(is_dark()));
+        }
+    }
+}
+
 fn watch_theme() {
     let Some(settings) = gtk::Settings::default() else {
         return;
@@ -60,7 +75,7 @@ fn watch_theme() {
     for prop in ["gtk-application-prefer-dark-theme", "gtk-interface-color-scheme"] {
         if settings.find_property(prop).is_some() {
             settings.connect_notify_local(Some(prop), |_, _| {
-                let dark = system_dark();
+                let dark = is_dark();
                 for w in gtk::Window::list_toplevels() {
                     if w.has_css_class("safyre-code") {
                         set_dark_class(&w, dark);

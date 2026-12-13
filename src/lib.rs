@@ -1,6 +1,8 @@
 pub mod app;
 pub mod conflict;
+pub mod editor;
 pub mod fs;
+pub mod keys;
 pub mod location;
 pub mod projects;
 pub mod recovery;

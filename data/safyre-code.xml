@@ -9,6 +9,7 @@
   <style name="cursor" foreground="#333333"/>
   <style name="right-margin" foreground="#9a9a95"/>
   <style name="bracket-match" background="#dcdcf5"/>
+  <style name="search-match" background="#f6e3a8"/>
   <style name="def:comment" foreground="#9a9a95" italic="true"/>
   <style name="def:keyword" foreground="#5b5fc7"/>
   <style name="def:string" foreground="#2e8b57"/>
