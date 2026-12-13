@@ -4,8 +4,9 @@
 //! File access is synchronous on the main thread for now (a slow server
 //! blocks the window while a save or reload runs).
 
+use super::find::Find;
 use super::{TabModel, TabState, glow};
-use crate::fs::{Kind, ProjectFs, Stamp};
+use crate::fs::{ProjectFs, Stamp};
 use crate::keys::{self, Mods, Shortcut, TextEdit};
 use crate::location::Location;
 use crate::recovery::Recovery;
@@ -40,6 +41,8 @@ struct Inner {
     loc: Location,
     tabs: RefCell<Vec<Rc<Tab>>>,
     on_saved: RefCell<Vec<SavedFn>>,
+    /// A tab is being closed: its page removal is not a tab switch.
+    closing: Cell<bool>,
 }
 
 struct Tab {
@@ -51,8 +54,10 @@ struct Tab {
     scroll: gtk::ScrolledWindow,
     note: gtk::Box,
     note_label: gtk::Label,
-    note_buttons: gtk::Box,
-    find: Find,
+    keep: gtk::Button,
+    use_new: gtk::Button,
+    edit_anyway: gtk::Button,
+    find: Rc<Find>,
     /// Set while we change the buffer ourselves (load/reload), so it isn't an edit.
     loading: Cell<bool>,
     /// The edit (by its time) last copied to the recovery store, and when.
@@ -60,15 +65,6 @@ struct Tab {
     stashed_at: Cell<Option<Instant>>,
     /// Glow generation: bumping it stops an older fade.
     glow: Rc<Cell<u32>>,
-}
-
-struct Find {
-    bar: gtk::Revealer,
-    entry: gtk::SearchEntry,
-    replace_row: gtk::Box,
-    replace: gtk::Entry,
-    status: gtk::Label,
-    search: sourceview5::SearchContext,
 }
 
 fn file_name(path: &str) -> &str {
@@ -85,12 +81,14 @@ impl EditorTabs {
         let notebook = gtk::Notebook::builder().scrollable(true).show_border(false).hexpand(true).vexpand(true).build();
         notebook.add_css_class("editor-tabs");
         let me = EditorTabs {
-            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()) }),
+            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), closing: Cell::new(false) }),
         };
         // autosave on tab switch
         let weak = Rc::downgrade(&me.inner);
         me.inner.notebook.connect_switch_page(move |_, _, _| {
-            if let Some(inner) = weak.upgrade() {
+            if let Some(inner) = weak.upgrade()
+                && !inner.closing.get()
+            {
                 EditorTabs { inner }.flush();
             }
         });
@@ -133,10 +131,12 @@ impl EditorTabs {
 
     /// Reopen a file with text from the recovery store (project reopened after
     /// a crash or a lost connection). Differs from disk → the conflict bar.
+    /// An open tab with edits of its own is left alone (the copy stays stored).
     pub fn open_recovered(&self, path: &str, text: String) -> anyhow::Result<()> {
         self.open(path)?;
         let tab = self.tab(path).expect("just opened");
-        tab.model.borrow_mut().restore(text, Instant::now());
+        tab.sync();
+        tab.model.borrow_mut().restore(text, Instant::now(), &self.inner.rec, &self.inner.loc);
         let text = tab.model.borrow().text.clone();
         tab.set_text(&text, false);
         tab.refresh();
@@ -182,7 +182,8 @@ impl EditorTabs {
         self.active().map(|t| t.view.clone())
     }
 
-    /// Any tab with text not yet on disk (unsaved, failed save, conflict, deleted).
+    /// Any tab with edits not yet on disk (waiting for autosave, failed save,
+    /// conflict, or edited after its file was deleted).
     pub fn has_unsaved(&self) -> bool {
         self.tabs().iter().any(|t| t.model.borrow().is_dirty())
     }
@@ -202,23 +203,25 @@ impl EditorTabs {
     }
 
     /// Save every tab that autosave may save, now (tab switch, focus loss,
-    /// close). Tabs waiting on Keep mine / Use the new version, or deleted
-    /// outside, only update their recovery copy.
+    /// window close). Tabs waiting on Keep mine / Use the new version, or
+    /// deleted outside, only update their recovery copy. Tabs whose last save
+    /// failed are left until their retry time (no blocking on a dead server).
     pub fn flush(&self) {
         for t in self.tabs() {
-            self.flush_tab(&t);
+            self.flush_tab(&t, false);
         }
     }
 
-    fn flush_tab(&self, t: &Tab) {
-        let (dirty, state) = {
+    /// `force`: try even while waiting to retry a failed save (closing).
+    fn flush_tab(&self, t: &Tab, force: bool) {
+        let (dirty, state, waiting) = {
             let m = t.model.borrow();
-            (m.is_dirty(), m.state)
+            (m.is_dirty(), m.state, m.waiting_to_retry(Instant::now()))
         };
         if !dirty {
             return;
         }
-        if matches!(state, TabState::Normal | TabState::Unsaved) {
+        if matches!(state, TabState::Normal | TabState::Unsaved) && (force || !waiting) {
             self.save_tab(t);
         } else {
             self.stash(t);
@@ -243,27 +246,39 @@ impl EditorTabs {
         }
     }
 
-    fn stash(&self, t: &Tab) {
+    /// Copy unsaved text to the recovery store; false if that failed.
+    fn stash(&self, t: &Tab) -> bool {
         t.sync();
-        let m = t.model.borrow();
-        match m.stash(&self.inner.rec, &self.inner.loc) {
-            Ok(()) => {
-                t.stashed.set(m.dirty_since);
-                t.stashed_at.set(Some(Instant::now()));
+        // the attempt counts even when it fails: no retrying every tick
+        t.stashed_at.set(Some(Instant::now()));
+        let ok = {
+            let mut m = t.model.borrow_mut();
+            match m.stash(&self.inner.rec, &self.inner.loc) {
+                Ok(()) => {
+                    t.stashed.set(m.dirty_since);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("safyre-code: recovery copy of {} failed: {e:#}", m.path);
+                    false
+                }
             }
-            Err(e) => eprintln!("safyre-code: recovery copy of {} failed: {e:#}", m.path),
-        }
+        };
+        t.refresh();
+        ok
     }
 
     fn save_tab(&self, t: &Tab) {
         t.sync();
         let saved = {
             let mut m = t.model.borrow_mut();
-            let before = m.loaded;
-            if let Err(e) = m.save(&*self.inner.fs, &self.inner.rec, &self.inner.loc) {
-                eprintln!("safyre-code: not saved {}: {e:#}", m.path);
+            match m.save(&*self.inner.fs, &self.inner.rec, &self.inner.loc) {
+                Ok(wrote) => wrote.then(|| m.path.clone()),
+                Err(e) => {
+                    eprintln!("safyre-code: not saved {}: {e:#}", m.path);
+                    None
+                }
             }
-            (m.loaded != before).then(|| m.path.clone())
         };
         t.refresh();
         if let Some(p) = saved {
@@ -334,17 +349,23 @@ impl EditorTabs {
     // ---- closing and switching ----
 
     /// Close a tab after one last save. Text that couldn't be saved stays in
-    /// the recovery store.
-    pub fn close(&self, path: &str) {
-        let Some(t) = self.tab(path) else { return };
-        self.flush_tab(&t);
-        if t.model.borrow().is_dirty() {
-            self.stash(&t);
+    /// the recovery store. Returns false, keeping the tab open, when the text
+    /// would be lost (not on disk and no recovery copy either).
+    pub fn close(&self, path: &str) -> bool {
+        let Some(t) = self.tab(path) else { return true };
+        // saves, or (conflict, deleted, save failed) refreshes the recovery copy
+        self.flush_tab(&t, true);
+        if !t.model.borrow().safe_to_drop() {
+            t.refresh();
+            return false;
         }
         self.inner.tabs.borrow_mut().retain(|x| !Rc::ptr_eq(x, &t));
         if let Some(n) = self.inner.notebook.page_num(&t.page) {
+            self.inner.closing.set(true);
             self.inner.notebook.remove_page(Some(n));
+            self.inner.closing.set(false);
         }
+        true
     }
 
     fn step(&self, by: i32) {
@@ -361,14 +382,14 @@ impl EditorTabs {
     /// Ctrl/Super+F
     pub fn find(&self) {
         if let Some(t) = self.active() {
-            t.open_find(false);
+            t.find.open(false);
         }
     }
 
     /// Ctrl/Super+H
     pub fn replace(&self) {
         if let Some(t) = self.active() {
-            t.open_find(true);
+            t.find.open(true);
         }
     }
 
@@ -382,7 +403,9 @@ impl EditorTabs {
             Shortcut::Find => self.find(),
             Shortcut::Replace => self.replace(),
             Shortcut::CloseTab => match self.active_path() {
-                Some(p) => self.close(&p),
+                Some(p) => {
+                    self.close(&p);
+                }
                 None => return false,
             },
             Shortcut::NextTab => self.step(1),
@@ -445,17 +468,17 @@ impl EditorTabs {
         let note_label = gtk::Label::new(None);
         note_label.set_xalign(0.0);
         note_label.set_hexpand(true);
-        let note_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let keep = gtk::Button::with_label("Keep mine");
         let use_new = gtk::Button::with_label("Use the new version");
-        note_buttons.append(&keep);
-        note_buttons.append(&use_new);
-        let note = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let edit_anyway = gtk::Button::with_label("Edit anyway");
+        let note = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         note.add_css_class("tab-note");
         note.append(&note_label);
-        note.append(&note_buttons);
+        note.append(&keep);
+        note.append(&use_new);
+        note.append(&edit_anyway);
 
-        let find = Find::new(&buffer);
+        let find = Find::new(&view);
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         page.append(&note);
         page.append(&find.bar);
@@ -471,7 +494,9 @@ impl EditorTabs {
             scroll,
             note,
             note_label,
-            note_buttons,
+            keep,
+            use_new,
+            edit_anyway,
             find,
             loading: Cell::new(false),
             stashed: Cell::new(None),
@@ -482,7 +507,7 @@ impl EditorTabs {
         tab.set_text(&text, false);
         tab.buffer.place_cursor(&tab.buffer.start_iter());
         tab.refresh();
-        self.wire(&tab, &keep, &use_new);
+        self.wire(&tab);
 
         self.inner.tabs.borrow_mut().push(tab.clone());
         self.inner.notebook.append_page(&tab.page, Some(&tab.title));
@@ -490,7 +515,7 @@ impl EditorTabs {
         tab
     }
 
-    fn wire(&self, tab: &Rc<Tab>, keep: &gtk::Button, use_new: &gtk::Button) {
+    fn wire(&self, tab: &Rc<Tab>) {
         let w = Rc::downgrade(tab);
         tab.buffer.connect_changed(move |_| {
             if let Some(t) = w.upgrade()
@@ -508,23 +533,30 @@ impl EditorTabs {
         let (me, w) = (Rc::downgrade(&self.inner), Rc::downgrade(tab));
         focus.connect_leave(move |_| {
             if let (Some(inner), Some(t)) = (me.upgrade(), w.upgrade()) {
-                EditorTabs { inner }.flush_tab(&t);
+                EditorTabs { inner }.flush_tab(&t, false);
             }
         });
         tab.view.add_controller(focus);
         let (me, w) = (Rc::downgrade(&self.inner), Rc::downgrade(tab));
-        keep.connect_clicked(move |_| {
+        tab.keep.connect_clicked(move |_| {
             if let (Some(inner), Some(t)) = (me.upgrade(), w.upgrade()) {
                 EditorTabs { inner }.keep_mine(&t);
             }
         });
         let (me, w) = (Rc::downgrade(&self.inner), Rc::downgrade(tab));
-        use_new.connect_clicked(move |_| {
+        tab.use_new.connect_clicked(move |_| {
             if let (Some(inner), Some(t)) = (me.upgrade(), w.upgrade()) {
                 EditorTabs { inner }.use_new(&t);
             }
         });
-        tab.find.wire(tab);
+        let w = Rc::downgrade(tab);
+        tab.edit_anyway.connect_clicked(move |_| {
+            if let Some(t) = w.upgrade() {
+                t.model.borrow_mut().edit_anyway();
+                t.refresh();
+                t.view.grab_focus();
+            }
+        });
     }
 }
 
@@ -614,184 +646,13 @@ impl Tab {
         let name = file_name(&m.path);
         self.title.set_text(&if m.is_dirty() { format!("{name} •") } else { name.to_string() });
         self.title.set_tooltip_text(Some(&m.path));
-        self.view.set_editable(!matches!(m.state, TabState::ReadOnly | TabState::CantShow));
-        self.scroll.set_visible(m.state != TabState::CantShow && !matches!(m.kind, Kind::Binary | Kind::Huge));
-        let note = match m.state {
-            TabState::Normal => None,
-            TabState::Conflict => Some("Changed outside —"),
-            TabState::Deleted => Some("Deleted"),
-            TabState::ReadOnly => Some("Read-only here"),
-            TabState::CantShow => Some("Can't show this file here"),
-            TabState::Unsaved => Some("Not saved yet — reconnecting…"),
-        };
+        self.view.set_editable(m.editable());
+        self.scroll.set_visible(m.state != TabState::CantShow);
+        let note = m.note();
         self.note.set_visible(note.is_some());
         self.note_label.set_text(note.unwrap_or(""));
-        self.note_buttons.set_visible(m.state == TabState::Conflict);
-    }
-
-    fn open_find(&self, replace: bool) {
-        let f = &self.find;
-        // start from the selection, if any
-        if let Some((s, e)) = self.buffer.selection_bounds()
-            && s.line() == e.line()
-        {
-            f.entry.set_text(&self.buffer.text(&s, &e, false));
-        }
-        f.replace_row.set_visible(replace && self.view.is_editable());
-        f.bar.set_reveal_child(true);
-        f.search.set_highlight(true);
-        f.entry.grab_focus();
-    }
-
-    fn close_find(&self) {
-        self.find.bar.set_reveal_child(false);
-        self.find.search.set_highlight(false);
-        self.view.grab_focus();
-    }
-
-    /// Select the next (or previous) match after the cursor.
-    fn find_step(&self, forward: bool) -> bool {
-        let s = &self.find.search;
-        let (a, b) = self.buffer.selection_bounds().unwrap_or_else(|| {
-            let i = self.buffer.iter_at_mark(&self.buffer.get_insert());
-            (i, i)
-        });
-        let hit = if forward { s.forward(&b) } else { s.backward(&a) };
-        match hit {
-            Some((ms, me, _)) => {
-                self.buffer.select_range(&ms, &me);
-                self.view.scroll_mark_onscreen(&self.buffer.get_insert());
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn replace_one(&self) {
-        let s = &self.find.search;
-        if let Some((mut a, mut b)) = self.buffer.selection_bounds()
-            && s.occurrence_position(&a, &b) > 0
-        {
-            let with = self.find.replace.text();
-            let _ = s.replace(&mut a, &mut b, &with);
-        }
-        self.find_step(true);
-    }
-
-    fn replace_all(&self) {
-        let with = self.find.replace.text();
-        match self.find.search.replace_all(&with) {
-            Ok(n) => self.find.status.set_text(&format!("Replaced {n}")),
-            Err(_) => self.find.status.set_text("Couldn't replace"),
-        }
-    }
-}
-
-impl Find {
-    fn new(buffer: &sourceview5::Buffer) -> Find {
-        let settings = sourceview5::SearchSettings::new();
-        settings.set_wrap_around(true);
-        let search = sourceview5::SearchContext::new(buffer, Some(&settings));
-        search.set_highlight(false);
-        let entry = gtk::SearchEntry::builder().placeholder_text("Find").hexpand(true).build();
-        let status = gtk::Label::new(None);
-        status.add_css_class("dim-label");
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.append(&entry);
-        row.append(&status);
-        let replace = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
-        let one = gtk::Button::with_label("Replace");
-        let all = gtk::Button::with_label("Replace all");
-        one.set_widget_name("replace-one");
-        all.set_widget_name("replace-all");
-        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        replace_row.append(&replace);
-        replace_row.append(&one);
-        replace_row.append(&all);
-        let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        col.add_css_class("find-bar");
-        col.append(&row);
-        col.append(&replace_row);
-        let bar = gtk::Revealer::builder().child(&col).reveal_child(false).build();
-        Find { bar, entry, replace_row, replace, status, search }
-    }
-
-    fn wire(&self, tab: &Rc<Tab>) {
-        let w = Rc::downgrade(tab);
-        self.entry.connect_search_changed(move |e| {
-            if let Some(t) = w.upgrade() {
-                let q = e.text();
-                t.find.search.settings().set_search_text((!q.is_empty()).then_some(q.as_str()));
-                // jump to the first match from where the selection starts
-                if let Some((a, _)) = t.buffer.selection_bounds() {
-                    t.buffer.place_cursor(&a);
-                }
-                t.find_step(true);
-            }
-        });
-        let w = Rc::downgrade(tab);
-        self.entry.connect_activate(move |_| {
-            if let Some(t) = w.upgrade() {
-                t.find_step(true);
-            }
-        });
-        let w = Rc::downgrade(tab);
-        self.entry.connect_next_match(move |_| {
-            if let Some(t) = w.upgrade() {
-                t.find_step(true);
-            }
-        });
-        let w = Rc::downgrade(tab);
-        self.entry.connect_previous_match(move |_| {
-            if let Some(t) = w.upgrade() {
-                t.find_step(false);
-            }
-        });
-        let w = Rc::downgrade(tab);
-        self.entry.connect_stop_search(move |_| {
-            if let Some(t) = w.upgrade() {
-                t.close_find();
-            }
-        });
-        let w = Rc::downgrade(tab);
-        self.search.connect_occurrences_count_notify(move |s| {
-            if let Some(t) = w.upgrade() {
-                let n = s.occurrences_count();
-                let q = t.find.entry.text();
-                t.find.status.set_text(&match n {
-                    _ if q.is_empty() => String::new(),
-                    -1 => String::new(),
-                    0 => "Not found".to_string(),
-                    1 => "1 found".to_string(),
-                    n => format!("{n} found"),
-                });
-            }
-        });
-        let buttons: Vec<gtk::Button> = {
-            let mut v = Vec::new();
-            let mut c = self.replace_row.first_child();
-            while let Some(w) = c {
-                c = w.next_sibling();
-                if let Ok(b) = w.downcast::<gtk::Button>() {
-                    v.push(b);
-                }
-            }
-            v
-        };
-        for b in buttons {
-            let w = Rc::downgrade(tab);
-            let all = b.widget_name() == "replace-all";
-            b.connect_clicked(move |_| {
-                if let Some(t) = w.upgrade() {
-                    if all { t.replace_all() } else { t.replace_one() }
-                }
-            });
-        }
-        let w = Rc::downgrade(tab);
-        self.replace.connect_activate(move |_| {
-            if let Some(t) = w.upgrade() {
-                t.replace_one();
-            }
-        });
+        self.keep.set_visible(m.state == TabState::Conflict);
+        self.use_new.set_visible(m.state == TabState::Conflict);
+        self.edit_anyway.set_visible(m.state == TabState::Lossy);
     }
 }

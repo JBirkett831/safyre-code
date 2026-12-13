@@ -5,6 +5,7 @@
 //!
 //! For checks without a keyboard: `EDITOR_CHECK_TYPE="2:hello\n;8:more"` types
 //! each text at the cursor after that many seconds, like keystrokes.
+//! `EDITOR_CHECK_RECOVERY=<dir>` puts the recovery store elsewhere.
 //! With `EDITOR_CHECK_SHOTS=<dir>`, creating `<dir>/shoot` saves the window as
 //! `<dir>/shot-<n>.png` (works while the screen is locked).
 
@@ -30,7 +31,9 @@ fn main() -> glib::ExitCode {
     app.connect_activate(move |app| {
         let fs: Rc<dyn ProjectFs> = Rc::new(LocalFs);
         // a throwaway recovery store, so the check never touches the real one
-        let rec = Rc::new(Recovery::new(std::env::temp_dir().join("safyre-code-example-recovery")));
+        let root = std::env::var_os("EDITOR_CHECK_RECOVERY").map(PathBuf::from);
+        let root = root.unwrap_or_else(|| std::env::temp_dir().join("safyre-code-example-recovery"));
+        let rec = Rc::new(Recovery::new(root));
         let loc = Location::Local(files[0].parent().expect("folder").to_path_buf());
         let tabs = EditorTabs::new(fs.clone(), rec, loc);
         for f in &files {

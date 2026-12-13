@@ -68,22 +68,15 @@ pub fn on_dark_change(f: impl Fn(bool) + 'static) {
     }
 }
 
+/// Keeps every window's `dark` class in step with the system.
 fn watch_theme() {
-    let Some(settings) = gtk::Settings::default() else {
-        return;
-    };
-    for prop in ["gtk-application-prefer-dark-theme", "gtk-interface-color-scheme"] {
-        if settings.find_property(prop).is_some() {
-            settings.connect_notify_local(Some(prop), |_, _| {
-                let dark = is_dark();
-                for w in gtk::Window::list_toplevels() {
-                    if w.has_css_class("safyre-code") {
-                        set_dark_class(&w, dark);
-                    }
-                }
-            });
+    on_dark_change(|dark| {
+        for w in gtk::Window::list_toplevels() {
+            if w.has_css_class("safyre-code") {
+                set_dark_class(&w, dark);
+            }
         }
-    }
+    });
 }
 
 /// Schemes are embedded and written to the cache folder, so dev runs and

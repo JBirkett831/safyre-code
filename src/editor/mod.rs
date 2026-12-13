@@ -3,6 +3,7 @@
 //! is ever lost: unsaved text sits in the recovery store until a save really
 //! lands, and neither side of a conflict is overwritten automatically.
 
+pub mod find;
 pub mod glow;
 pub mod view;
 
@@ -10,6 +11,7 @@ use crate::conflict::{self, Action};
 use crate::fs::{Kind, Loaded, ProjectFs, Stamp};
 use crate::location::Location;
 use crate::recovery::Recovery;
+use crate::ssh::SshError;
 use anyhow::{Result, anyhow};
 use std::time::{Duration, Instant};
 
@@ -29,8 +31,19 @@ pub enum TabState {
     ReadOnly,
     /// Binary or huge: no text.
     CantShow,
-    /// Last save failed; text is in the recovery store.
+    /// Not valid UTF-8: shown lossy and read-only until the owner picks "Edit anyway".
+    Lossy,
+    /// Last save failed; text is in the recovery store (see `problem`).
     Unsaved,
+}
+
+/// Why the last save failed, in owner terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveProblem {
+    /// Server unreachable or asking to log in again.
+    Connection,
+    DiskFull,
+    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -40,8 +53,8 @@ pub struct TabModel {
     pub text: String,
     /// Stamp of the disk file we last read or wrote.
     pub loaded: Stamp,
-    /// `Lossy` means "not valid UTF-8 and not edited yet": such a tab never writes.
-    /// The first edit turns it into `Text` (the owner chose to change it).
+    /// `Lossy` = not valid UTF-8 and not opened for editing: never written.
+    /// `edit_anyway` turns it into `Text`.
     pub kind: Kind,
     /// Time of the last edit not yet saved (None = clean).
     pub dirty_since: Option<Instant>,
@@ -49,6 +62,10 @@ pub struct TabModel {
     pub read_only: bool,
     /// After a failed save, don't retry before this.
     pub retry_at: Option<Instant>,
+    /// Set by a failed save.
+    pub problem: Option<SaveProblem>,
+    /// The last recovery copy failed: unsaved text exists only in this tab.
+    pub backup_failed: bool,
 }
 
 impl TabModel {
@@ -62,6 +79,8 @@ impl TabModel {
             state: TabState::Normal,
             read_only: l.read_only,
             retry_at: None,
+            problem: None,
+            backup_failed: false,
         };
         t.state = t.resting_state();
         t
@@ -76,7 +95,8 @@ impl TabModel {
         match self.kind {
             Kind::Binary | Kind::Huge => TabState::CantShow,
             _ if self.read_only => TabState::ReadOnly,
-            _ => TabState::Normal,
+            Kind::Lossy => TabState::Lossy,
+            Kind::Text => TabState::Normal,
         }
     }
 
@@ -84,12 +104,23 @@ impl TabModel {
         self.dirty_since.is_some()
     }
 
+    /// Whether the text may be changed in the view.
+    pub fn editable(&self) -> bool {
+        !matches!(self.state, TabState::ReadOnly | TabState::CantShow | TabState::Lossy)
+    }
+
     /// The owner changed the text (call after updating `text`).
     pub fn edited(&mut self, now: Instant) {
         self.dirty_since = Some(now);
+    }
+
+    /// "Edit anyway" on a lossy file: from now on it saves as UTF-8.
+    pub fn edit_anyway(&mut self) {
         if self.kind == Kind::Lossy {
-            // an explicit change: from now on it saves as UTF-8
             self.kind = Kind::Text;
+            if self.state == TabState::Lossy {
+                self.state = self.resting_state();
+            }
         }
     }
 
@@ -100,23 +131,40 @@ impl TabModel {
         matches!(self.state, TabState::Normal | TabState::Unsaved)
             && self.kind == Kind::Text
             && now.saturating_duration_since(since) >= AUTOSAVE_AFTER
-            && self.retry_at.is_none_or(|r| now >= r)
+            && !self.waiting_to_retry(now)
+    }
+
+    /// A save failed recently; trying again now would only block on it.
+    pub fn waiting_to_retry(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|r| now < r)
+    }
+
+    /// The tab can go away without losing text: clean, or its text is in the
+    /// recovery store.
+    pub fn safe_to_drop(&self) -> bool {
+        !self.is_dirty() || !self.backup_failed
     }
 
     /// Put the unsaved text in the recovery store (for states that don't autosave).
-    pub fn stash(&self, rec: &Recovery, loc: &Location) -> Result<()> {
-        if self.is_dirty() { rec.put(loc, &self.path, &self.text) } else { Ok(()) }
+    pub fn stash(&mut self, rec: &Recovery, loc: &Location) -> Result<()> {
+        if self.is_dirty() { self.backup(rec, loc) } else { Ok(()) }
     }
 
-    /// Save if there is something to save. Recovery copy first; the disk is
-    /// re-checked right before writing so an outside change is never overwritten.
-    /// In Deleted state this recreates the file. Conflict, ReadOnly and
-    /// CantShow never write; an unedited lossy file never writes.
-    pub fn save(&mut self, fs: &dyn ProjectFs, rec: &Recovery, loc: &Location) -> Result<()> {
+    fn backup(&mut self, rec: &Recovery, loc: &Location) -> Result<()> {
+        let r = rec.put(loc, &self.path, &self.text);
+        self.backup_failed = r.is_err();
+        r
+    }
+
+    /// Save if there is something to save; Ok(true) when the file was written.
+    /// Recovery copy first; the disk is re-checked right before writing so an
+    /// outside change is never overwritten. In Deleted state this recreates the
+    /// file. Conflict, ReadOnly, CantShow and Lossy never write.
+    pub fn save(&mut self, fs: &dyn ProjectFs, rec: &Recovery, loc: &Location) -> Result<bool> {
         match self.state {
-            TabState::CantShow | TabState::ReadOnly => {
+            TabState::CantShow | TabState::ReadOnly | TabState::Lossy => {
                 self.stash(rec, loc)?;
-                return Ok(());
+                return Ok(false);
             }
             TabState::Conflict => {
                 self.stash(rec, loc)?;
@@ -125,13 +173,13 @@ impl TabModel {
             TabState::Normal | TabState::Unsaved | TabState::Deleted => {}
         }
         if self.kind != Kind::Text || (!self.is_dirty() && self.state != TabState::Deleted) {
-            return Ok(());
+            return Ok(false);
         }
-        let put = rec.put(loc, &self.path, &self.text);
+        let put = self.backup(rec, loc);
         // never write over something we haven't seen
         let disk = match fs.stamp(&self.path) {
             Ok(d) => d,
-            Err(e) => return Err(self.failed(e, put)),
+            Err(e) => return Err(self.failed(e, put, loc)),
         };
         match disk {
             None if self.state != TabState::Deleted => {
@@ -144,7 +192,7 @@ impl TabModel {
             }
             _ => {}
         }
-        self.write(fs, rec, loc, put)
+        self.write(fs, rec, loc, put).map(|()| true)
     }
 
     /// The disk changed under us but already holds exactly our text (e.g. a
@@ -170,17 +218,41 @@ impl TabModel {
                 self.loaded = stamp;
                 self.dirty_since = None;
                 self.retry_at = None;
+                self.problem = None;
+                self.backup_failed = false;
                 self.state = self.resting_state();
                 Ok(())
             }
-            Err(e) => Err(self.failed(e, put)),
+            Err(e) => Err(self.failed(e, put, loc)),
         }
     }
 
-    fn failed(&mut self, e: anyhow::Error, put: Result<()>) -> anyhow::Error {
+    fn failed(&mut self, e: anyhow::Error, put: Result<()>, loc: &Location) -> anyhow::Error {
         self.state = TabState::Unsaved;
+        self.problem = Some(problem_of(&e, loc));
         self.retry_at = Some(Instant::now() + RETRY_AFTER);
         with_put(e, put)
+    }
+
+    /// The note shown above the text, if any (owner-facing words).
+    pub fn note(&self) -> Option<&'static str> {
+        let no_backup = self.is_dirty() && self.backup_failed;
+        Some(match self.state {
+            TabState::Normal | TabState::Unsaved if no_backup => "Not saved yet — and no backup copy",
+            TabState::Normal => return None,
+            TabState::Conflict if no_backup => "Changed outside, and no backup copy of yours —",
+            TabState::Conflict => "Changed outside —",
+            TabState::Deleted if no_backup => "Deleted — and no backup copy of your changes",
+            TabState::Deleted => "Deleted",
+            TabState::ReadOnly => "Read-only here",
+            TabState::CantShow => "Can't show this file here",
+            TabState::Lossy => "Some characters can't be shown here",
+            TabState::Unsaved => match self.problem {
+                Some(SaveProblem::Connection) => "Not saved yet — reconnecting…",
+                Some(SaveProblem::DiskFull) => "Not saved yet — disk is full, trying again…",
+                _ => "Not saved yet — trying again…",
+            },
+        })
     }
 
     /// Re-read from disk, dropping our text.
@@ -214,7 +286,7 @@ impl TabModel {
 
     /// "Keep mine": write our text over the outside change.
     pub fn keep_mine(&mut self, fs: &dyn ProjectFs, rec: &Recovery, loc: &Location) -> Result<()> {
-        let put = rec.put(loc, &self.path, &self.text);
+        let put = self.backup(rec, loc);
         self.write(fs, rec, loc, put)
     }
 
@@ -225,14 +297,37 @@ impl TabModel {
         Ok(())
     }
 
-    /// Text from the recovery store for this file (reopened project). If it
-    /// differs from the disk, the owner picks: Keep mine / Use the new version.
-    pub fn restore(&mut self, text: String, now: Instant) {
-        if text != self.text {
-            self.text = text;
-            self.edited(now);
-            self.state = TabState::Conflict;
+    /// Text from the recovery store for this file (reopened project). Same as
+    /// the disk → the copy is dropped. Different → the owner picks: Keep mine /
+    /// Use the new version. Files we can't write or show leave the copy where it is.
+    pub fn restore(&mut self, text: String, now: Instant, rec: &Recovery, loc: &Location) {
+        if matches!(self.state, TabState::ReadOnly | TabState::CantShow) || self.is_dirty() {
+            return;
         }
+        if text == self.text {
+            rec.take(loc, &self.path);
+            return;
+        }
+        self.edit_anyway();
+        self.text = text;
+        self.edited(now);
+        self.state = TabState::Conflict;
+    }
+}
+
+fn problem_of(e: &anyhow::Error, loc: &Location) -> SaveProblem {
+    let full = e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)
+            || c.to_string().contains("No space left")
+    });
+    if full {
+        return SaveProblem::DiskFull;
+    }
+    match e.downcast_ref::<SshError>() {
+        Some(SshError::Remote(_)) => SaveProblem::Other,
+        Some(_) => SaveProblem::Connection,
+        None if loc.host().is_some() => SaveProblem::Connection,
+        None => SaveProblem::Other,
     }
 }
 
@@ -249,7 +344,6 @@ mod tests {
     use super::*;
     use crate::fs::local::LocalFs;
     use crate::fs::Entry;
-    use crate::ssh::SshError;
     use std::path::Path;
 
     struct Fixture {
@@ -277,9 +371,11 @@ mod tests {
         std::fs::read(f).unwrap()
     }
 
-    /// Like a server whose connection just dropped: reads work from the cache, writes fail.
-    struct DownFs;
-    impl ProjectFs for DownFs {
+    /// Reads work, writes fail with the given error (e.g. a server whose
+    /// connection just dropped).
+    struct FailFs(fn() -> anyhow::Error);
+    const DOWN: FailFs = FailFs(|| SshError::Down.into());
+    impl ProjectFs for FailFs {
         fn list(&self, d: &str) -> Result<Vec<Entry>> {
             LocalFs.list(d)
         }
@@ -287,7 +383,7 @@ mod tests {
             LocalFs.read(p)
         }
         fn write(&self, _: &str, _: &[u8]) -> Result<Stamp> {
-            Err(SshError::Down.into())
+            Err(self.0())
         }
         fn create_dir(&self, _: &str) -> Result<()> {
             Err(SshError::Down.into())
@@ -320,8 +416,9 @@ mod tests {
         tab.edited(t0 + Duration::from_millis(500));
         assert!(!tab.due(t0 + Duration::from_millis(1400)));
         assert!(tab.due(t0 + Duration::from_millis(1500)));
-        tab.save(&LocalFs, &x.rec, &x.loc).unwrap();
+        assert!(tab.save(&LocalFs, &x.rec, &x.loc).unwrap(), "wrote");
         assert_eq!(disk(&x.f), b"hello world\n");
+        assert!(!tab.save(&LocalFs, &x.rec, &x.loc).unwrap(), "nothing to write when clean");
         assert_eq!(tab.dirty_since, None);
         assert_eq!(tab.state, TabState::Normal);
         assert!(!tab.due(t0 + Duration::from_secs(10)));
@@ -333,12 +430,14 @@ mod tests {
     fn failed_save_keeps_recovery() {
         let x = fixture(b"theirs\n");
         let t0 = Instant::now();
-        let mut tab = TabModel::open(&x.f, &DownFs).unwrap();
+        let mut tab = TabModel::open(&x.f, &DOWN).unwrap();
         tab.text = "mine\n".into();
         tab.edited(t0);
-        let err = tab.save(&DownFs, &x.rec, &x.loc).unwrap_err();
+        let err = tab.save(&DOWN, &x.rec, &x.loc).unwrap_err();
         assert!(matches!(err.downcast_ref::<SshError>(), Some(SshError::Down)), "{err:#}");
         assert_eq!(tab.state, TabState::Unsaved);
+        assert_eq!(tab.note(), Some("Not saved yet — reconnecting…"));
+        assert!(tab.safe_to_drop(), "text is in the recovery store");
         assert!(tab.is_dirty());
         assert_eq!(tab.text, "mine\n");
         assert_eq!(disk(&x.f), b"theirs\n");
@@ -424,18 +523,100 @@ mod tests {
         let before = LocalFs.stamp(&x.f).unwrap();
         let t0 = Instant::now();
         let mut tab = TabModel::open(&x.f, &LocalFs).unwrap();
+        assert_eq!((tab.kind, tab.state), (Kind::Lossy, TabState::Lossy));
+        assert!(!tab.editable(), "read-only until the owner says Edit anyway");
+        assert_eq!(tab.note(), Some("Some characters can't be shown here"));
+        assert!(!tab.due(t0 + Duration::from_secs(60)));
+        assert!(!tab.save(&LocalFs, &x.rec, &x.loc).unwrap());
+        // a stray change (shouldn't happen: the view is read-only) still never writes
+        tab.edited(t0);
         assert_eq!(tab.kind, Kind::Lossy);
         assert!(!tab.due(t0 + Duration::from_secs(60)));
-        tab.save(&LocalFs, &x.rec, &x.loc).unwrap();
+        assert!(!tab.save(&LocalFs, &x.rec, &x.loc).unwrap());
         assert_eq!(disk(&x.f), b"caf\xe9\n", "never re-encoded without a change");
         assert_eq!(LocalFs.stamp(&x.f).unwrap(), before);
-        // the owner edits: now it's theirs to save, as UTF-8
+        // "Edit anyway": now it's the owner's to change, saved as UTF-8
+        tab.edit_anyway();
+        assert_eq!((tab.kind, tab.state), (Kind::Text, TabState::Normal));
+        assert!(tab.editable());
+        assert_eq!(tab.note(), None);
         tab.text = "café\n".into();
         tab.edited(t0);
-        assert_eq!(tab.kind, Kind::Text);
         assert!(tab.due(t0 + AUTOSAVE_AFTER));
-        tab.save(&LocalFs, &x.rec, &x.loc).unwrap();
+        assert!(tab.save(&LocalFs, &x.rec, &x.loc).unwrap());
         assert_eq!(disk(&x.f), "café\n".as_bytes());
+    }
+
+    #[test]
+    fn failed_save_without_backup_keeps_tab() {
+        let x = fixture(b"theirs\n");
+        // a recovery root that can't be created (a file is in the way), like a full disk
+        let blocker = x._d.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let rec = Recovery::new(blocker.join("rec"));
+        let mut tab = TabModel::open(&x.f, &DOWN).unwrap();
+        tab.text = "mine\n".into();
+        tab.edited(Instant::now());
+        let err = tab.save(&DOWN, &rec, &x.loc).unwrap_err();
+        assert!(format!("{err:#}").contains("recovery copy failed"), "{err:#}");
+        assert_eq!(tab.state, TabState::Unsaved);
+        assert!(tab.backup_failed);
+        assert!(!tab.safe_to_drop(), "closing now would lose the text");
+        assert_eq!(tab.note(), Some("Not saved yet — and no backup copy"));
+        assert!(tab.stash(&rec, &x.loc).is_err());
+        assert!(!tab.safe_to_drop());
+        // the backup store works again: safe to drop, normal note
+        tab.stash(&x.rec, &x.loc).unwrap();
+        assert!(tab.safe_to_drop());
+        assert_eq!(tab.note(), Some("Not saved yet — reconnecting…"));
+        // and a real save clears everything
+        assert!(tab.save(&LocalFs, &rec, &x.loc).unwrap());
+        assert!(!tab.backup_failed && tab.safe_to_drop() && tab.note().is_none());
+    }
+
+    #[test]
+    fn unsaved_note_names_the_problem() {
+        let x = fixture(b"a\n");
+        let remote = Location::Remote { host: "web".into(), path: "/srv".into() };
+        let rec = Recovery::new(x._d.path().join("rec2"));
+        let cases: [(FailFs, &Location, &str); 5] = [
+            (DOWN, &x.loc, "Not saved yet — reconnecting…"),
+            (FailFs(|| std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()), &x.loc, "Not saved yet — trying again…"),
+            (FailFs(|| std::io::Error::from(std::io::ErrorKind::StorageFull).into()), &x.loc, "Not saved yet — disk is full, trying again…"),
+            (FailFs(|| anyhow!("unexpected reply")), &remote, "Not saved yet — reconnecting…"),
+            (FailFs(|| SshError::Remote("mv: permission denied".into()).into()), &remote, "Not saved yet — trying again…"),
+        ];
+        for (fs, loc, want) in cases {
+            let mut tab = TabModel::open(&x.f, &fs).unwrap();
+            tab.text = "b\n".into();
+            tab.edited(Instant::now());
+            assert!(tab.save(&fs, &rec, loc).is_err());
+            assert_eq!(tab.note(), Some(want));
+            rec.take(loc, &x.f);
+        }
+    }
+
+    #[test]
+    fn restore_recovered_text() {
+        let x = fixture(b"disk\n");
+        let now = Instant::now();
+        // same as disk: the copy just goes
+        x.rec.put(&x.loc, &x.f, "disk\n").unwrap();
+        let mut tab = TabModel::open(&x.f, &LocalFs).unwrap();
+        tab.restore("disk\n".into(), now, &x.rec, &x.loc);
+        assert!(!tab.is_dirty() && x.rec.list(&x.loc).is_empty());
+        // different: the owner chooses
+        tab.restore("mine\n".into(), now, &x.rec, &x.loc);
+        assert_eq!((tab.state, tab.text.as_str()), (TabState::Conflict, "mine\n"));
+        assert!(tab.is_dirty());
+        // read-only files keep their copy in the store and stay read-only
+        let mut l = LocalFs.read(&x.f).unwrap();
+        l.read_only = true;
+        let mut ro = TabModel::from_loaded(&x.f, l);
+        x.rec.put(&x.loc, &x.f, "kept\n").unwrap();
+        ro.restore("kept\n".into(), now, &x.rec, &x.loc);
+        assert_eq!((ro.state, ro.text.as_str()), (TabState::ReadOnly, "disk\n"));
+        assert_eq!(x.rec.list(&x.loc).len(), 1);
     }
 
     #[test]
@@ -472,17 +653,23 @@ mod tests {
     #[test]
     fn read_only_and_cant_show_never_write() {
         let x = fixture(b"\0\x01binary");
-        let tab = TabModel::open(&x.f, &LocalFs).unwrap();
+        let mut tab = TabModel::open(&x.f, &LocalFs).unwrap();
         assert_eq!(tab.state, TabState::CantShow);
+        assert!(!tab.editable());
+        tab.edited(Instant::now());
+        assert!(!tab.due(Instant::now() + Duration::from_secs(60)));
+        assert!(!tab.save(&LocalFs, &x.rec, &x.loc).unwrap());
+        assert_eq!(disk(&x.f), b"\0\x01binary");
         let y = fixture(b"locked\n");
         let mut l = LocalFs.read(&y.f).unwrap();
         l.read_only = true;
         let mut tab = TabModel::from_loaded(&y.f, l);
         assert_eq!(tab.state, TabState::ReadOnly);
+        assert!(!tab.editable());
         tab.text = "x".into();
         tab.edited(Instant::now());
         assert!(!tab.due(Instant::now() + Duration::from_secs(60)));
-        let _ = tab.save(&LocalFs, &y.rec, &y.loc);
+        assert!(!tab.save(&LocalFs, &y.rec, &y.loc).unwrap());
         assert_eq!(disk(&y.f), b"locked\n");
     }
 }

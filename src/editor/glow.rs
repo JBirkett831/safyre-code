@@ -1,12 +1,15 @@
 //! Which lines changed when a file is reloaded, so they can glow briefly.
 
 use std::ops::Range;
+use std::time::Duration;
 
 /// Line ranges (0-based, in `new`) that were inserted or changed. Pure deletions
 /// leave nothing to light up.
 pub fn changed_lines(old: &str, new: &str) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
-    for op in similar::TextDiff::from_lines(old, new).ops() {
+    // past the deadline the diff gets coarser, never slow (huge reloads)
+    let diff = similar::TextDiff::configure().timeout(Duration::from_millis(200)).diff_lines(old, new);
+    for op in diff.ops() {
         let r = op.new_range();
         if matches!(op.tag(), similar::DiffTag::Equal) || r.is_empty() {
             continue;
