@@ -14,9 +14,11 @@
 //!   row <name>         open a folder in the server folder picker
 //!   open <path>        what Open folder… does with the chosen folder
 //!   term <text>        type into the sign-in terminal (`\n` for Enter)
+//!   popovers           print whether each open popover is mapped (and its size)
 //!   windows            print the open windows' titles
 //!   start              what starting Safyre Code again does (show the start drop)
 //!   close <title>      close the window whose title starts with this
+//!   status <text>      show a status line on the page in front (as an error)
 
 mod common;
 
@@ -68,6 +70,13 @@ fn commands(app: &gtk::Application, shared: &Shared) {
             let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
             match cmd {
                 "shoot" => shoot(&app, &dir, arg),
+                "popovers" => {
+                    for w in all_widgets(&app) {
+                        if let Some(p) = w.downcast_ref::<gtk::Popover>() {
+                            eprintln!("popover mapped={} visible={} size={}x{}", p.is_mapped(), p.is_visible(), p.width(), p.height());
+                        }
+                    }
+                }
                 "click" => click(&app, arg),
                 "bead" => bead(&app, arg),
                 "menu" => {
@@ -111,6 +120,10 @@ fn commands(app: &gtk::Application, shared: &Shared) {
                         }
                     }
                 }
+                "status" => match safyre_code::start::current() {
+                    Some(d) => d.set_status(Some(arg), true),
+                    None => eprintln!("no start drop"),
+                },
                 "start" => {
                     safyre_code::start::show(&app, &shared);
                 }
@@ -120,6 +133,7 @@ fn commands(app: &gtk::Application, shared: &Shared) {
                         eprintln!("window {:?} visible={}", w.title(), w.is_visible());
                     }
                 }
+                _ if common::drop_cmd(cmd, arg) => {}
                 _ => eprintln!("unknown command"),
             }
         }

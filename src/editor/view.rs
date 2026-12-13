@@ -56,6 +56,8 @@ struct Inner {
     /// Tab opened (path, its view) / closed (path): language servers.
     on_opened: RefCell<Vec<OpenedFn>>,
     on_closed: RefCell<Vec<SavedFn>>,
+    /// Tabs opened, closed, switched or renamed (unsaved mark): the bar's beads.
+    on_changed: RefCell<Vec<Rc<dyn Fn()>>>,
     /// A tab is being closed: its page removal is not a tab switch.
     closing: Cell<bool>,
     /// The server doesn't answer: hold edits in the recovery store, don't save.
@@ -101,10 +103,11 @@ fn scheme() -> Option<sourceview5::StyleScheme> {
 
 impl EditorTabs {
     pub fn new(fs: Rc<dyn ProjectFs>, rec: Rc<Recovery>, loc: Location) -> EditorTabs {
-        let notebook = gtk::Notebook::builder().scrollable(true).show_border(false).hexpand(true).vexpand(true).build();
+        // the tabs show as beads in the drop's bar (window.rs), not here
+        let notebook = gtk::Notebook::builder().show_tabs(false).show_border(false).hexpand(true).vexpand(true).build();
         notebook.add_css_class("editor-tabs");
         let me = EditorTabs {
-            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), on_opened: RefCell::new(Vec::new()), on_closed: RefCell::new(Vec::new()), closing: Cell::new(false), offline: Cell::new(false) }),
+            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), on_opened: RefCell::new(Vec::new()), on_closed: RefCell::new(Vec::new()), on_changed: RefCell::new(Vec::new()), closing: Cell::new(false), offline: Cell::new(false) }),
         };
         // autosave on tab switch
         let weak = Rc::downgrade(&me.inner);
@@ -114,6 +117,16 @@ impl EditorTabs {
             {
                 EditorTabs { inner }.flush();
             }
+        });
+        let weak = Rc::downgrade(&me.inner);
+        me.inner.notebook.connect_switch_page(move |_, _, _| {
+            // after the switch: idle, so `current` is the new page
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(inner) = weak.upgrade() {
+                    EditorTabs { inner }.changed();
+                }
+            });
         });
         // autosave ~1 s after typing stops
         let weak = Rc::downgrade(&me.inner);
@@ -134,6 +147,53 @@ impl EditorTabs {
             }
         });
         me
+    }
+
+    /// Each open tab's file name and whether it holds unsaved text, in order.
+    pub fn names(&self) -> Vec<(String, bool)> {
+        let nb = &self.inner.notebook;
+        (0..nb.n_pages())
+            .filter_map(|n| {
+                let page = nb.nth_page(Some(n))?;
+                let t = self.inner.tabs.borrow().iter().find(|t| t.page.upcast_ref::<gtk::Widget>() == &page).cloned()?;
+                let m = t.model.borrow();
+                Some((file_name(&m.path).to_string(), m.is_dirty()))
+            })
+            .collect()
+    }
+
+    /// The tab in front, by position.
+    pub fn current(&self) -> Option<usize> {
+        self.inner.notebook.current_page().map(|n| n as usize)
+    }
+
+    /// Bring the tab at `n` to the front.
+    pub fn select(&self, n: usize) {
+        if (n as u32) < self.inner.notebook.n_pages() {
+            self.inner.notebook.set_current_page(Some(n as u32));
+            if let Some(v) = self.active_view() {
+                v.grab_focus();
+            }
+        }
+    }
+
+    /// The path of the tab at `n`.
+    pub fn path_at(&self, n: usize) -> Option<String> {
+        let page = self.inner.notebook.nth_page(Some(n as u32))?;
+        let tabs = self.inner.tabs.borrow();
+        tabs.iter().find(|t| t.page.upcast_ref::<gtk::Widget>() == &page).map(|t| t.model.borrow().path.clone())
+    }
+
+    /// Tabs opened, closed, switched, or marked unsaved / saved.
+    pub fn connect_changed(&self, f: impl Fn() + 'static) {
+        self.inner.on_changed.borrow_mut().push(Rc::new(f));
+    }
+
+    fn changed(&self) {
+        let cbs = self.inner.on_changed.borrow().clone();
+        for f in cbs {
+            f();
+        }
     }
 
     pub fn widget(&self) -> gtk::Widget {
@@ -497,6 +557,7 @@ impl EditorTabs {
             self.inner.notebook.remove_page(Some(n));
             self.inner.closing.set(false);
         }
+        self.changed();
         let cbs = self.inner.on_closed.borrow().clone();
         for f in cbs {
             f(path);
@@ -647,7 +708,14 @@ impl EditorTabs {
 
         self.inner.tabs.borrow_mut().push(tab.clone());
         self.inner.notebook.append_page(&tab.page, Some(&tab.title));
-        self.inner.notebook.set_tab_reorderable(&tab.page, true);
+        // the title gains / loses its unsaved mark: the bead follows
+        let me = Rc::downgrade(&self.inner);
+        tab.title.connect_label_notify(move |_| {
+            if let Some(inner) = me.upgrade() {
+                EditorTabs { inner }.changed();
+            }
+        });
+        self.changed();
         let cbs = self.inner.on_opened.borrow().clone();
         for f in cbs {
             f(&path, &tab.view);

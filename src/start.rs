@@ -3,7 +3,9 @@
 //! server…** (the server pages live in `servers.rs`). Opening a project closes
 //! the start drop; starting Safyre Code again brings it back.
 
+use crate::fit::Place;
 use crate::fs::{ProjectFs, local::LocalFs, remote::RemoteFs};
+use crate::layout::{self, LABEL_H, Outline, Rect, START_PITCH};
 use crate::location::Location;
 use crate::projects::{Project, Store};
 use crate::ssh::Conn;
@@ -11,7 +13,7 @@ use crate::window::{ProjectWindow, Shared};
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -72,6 +74,7 @@ pub fn open_project(app: &gtk::Application, shared: &Shared, loc: &Location, fs:
         run_command: None,
         open_tabs: Vec::new(),
         panes: Default::default(),
+        ai: None,
     });
     let w = ProjectWindow::open(app, &project, fs, shared.clone());
     w.present();
@@ -99,6 +102,11 @@ pub fn show(app: &gtk::Application, shared: &Shared) -> StartDrop {
     d
 }
 
+/// The start drop showing now, if any (as it is: no page change).
+pub fn current() -> Option<StartDrop> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
 /// A start drop that may have been closed.
 #[derive(Clone)]
 pub struct WeakDrop(std::rc::Weak<Inner>);
@@ -120,10 +128,17 @@ struct Inner {
     window: gtk::ApplicationWindow,
     stack: gtk::Stack,
     search: gtk::SearchEntry,
+    /// The project beads, each placed in the curve's rows…
+    placed: RefCell<Vec<gtk::Button>>,
+    /// …or, when there are more than places, all of them in a scrolled list.
     flow: gtk::FlowBox,
     scroll: gtk::ScrolledWindow,
     /// The projects page: never rebuilt, so bead menus hang off it.
-    page: gtk::Box,
+    page: Place,
+    /// The window's content: the pages, and the status line over them.
+    root: Place,
+    /// meniscus's outline for this drop (None: the inscribed circle).
+    outline: Cell<Option<Outline>>,
     empty: gtk::Label,
     status: gtk::Label,
     beads: RefCell<Vec<BeadInfo>>,
@@ -133,6 +148,7 @@ impl StartDrop {
     fn new(app: &gtk::Application, shared: &Shared) -> StartDrop {
         let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         title.add_css_class("start-head");
+        title.set_halign(gtk::Align::Center);
         let dot = gtk::Label::new(Some("●"));
         dot.add_css_class("project-dot");
         let name = gtk::Label::new(Some("Safyre Code"));
@@ -149,34 +165,35 @@ impl StartDrop {
         flow.add_css_class("start-beads");
         flow.set_selection_mode(gtk::SelectionMode::None);
         flow.set_homogeneous(true);
-        flow.set_max_children_per_line(6);
+        flow.set_max_children_per_line(12);
         flow.set_valign(gtk::Align::Start);
-        flow.set_column_spacing(6);
-        flow.set_row_spacing(10);
+        flow.set_halign(gtk::Align::Center);
+        flow.set_column_spacing(0);
+        flow.set_row_spacing(8);
         let empty = gtk::Label::new(None);
         empty.add_css_class("placeholder");
-        empty.set_vexpand(true);
+        empty.set_wrap(true);
+        empty.set_justify(gtk::Justification::Center);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
             .child(&flow)
             .build();
         let open = gtk::Button::with_label("Open folder…");
         let connect = gtk::Button::with_label("Connect to server…");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.set_halign(gtk::Align::Center);
+        row.set_valign(gtk::Align::Center);
         row.add_css_class("start-actions");
         for b in [&open, &connect] {
             b.add_css_class("bead");
             b.add_css_class("start-action");
             row.append(b);
         }
-        let projects = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        projects.append(&handle);
-        projects.append(&search);
-        projects.append(&scroll);
-        projects.append(&empty);
-        projects.append(&row);
+        // placed by layout::start (the placer is set below)
+        let projects = Place::new(|_, _, _| Vec::new());
+        for c in [handle.upcast_ref::<gtk::Widget>(), search.upcast_ref(), scroll.upcast_ref(), empty.upcast_ref(), row.upcast_ref()] {
+            projects.add(c);
+        }
 
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::Crossfade);
@@ -184,11 +201,12 @@ impl StartDrop {
         let status = gtk::Label::new(None);
         status.add_css_class("start-status");
         status.set_wrap(true);
+        status.set_justify(gtk::Justification::Center);
         status.set_visible(false);
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        body.add_css_class("start");
-        body.append(&stack);
-        body.append(&status);
+        let root = Place::new(|_, _, _| Vec::new());
+        root.add_css_class("start");
+        root.add(&stack);
+        root.add(&status);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -197,7 +215,7 @@ impl StartDrop {
             .default_height(520)
             // meniscus draws the drop: no title strip.
             .decorated(false)
-            .child(&body)
+            .child(&root)
             .build();
         crate::style::adopt(&window);
 
@@ -208,14 +226,27 @@ impl StartDrop {
                 window: window.clone(),
                 stack: stack.clone(),
                 search: search.clone(),
+                placed: RefCell::new(Vec::new()),
                 flow,
                 scroll: scroll.clone(),
                 page: projects.clone(),
+                root: root.clone(),
+                outline: Cell::new(None),
                 empty,
                 status,
                 beads: RefCell::new(Vec::new()),
             }),
         };
+        let w = d.downgrade();
+        root.set_placer(move |width, height, o| match w.upgrade() {
+            Some(d) => d.place_root(width, height, o),
+            None => Vec::new(),
+        });
+        let (w, parts) = (d.downgrade(), (handle, search.clone(), row));
+        projects.set_placer(move |width, height, o| match w.upgrade() {
+            Some(d) => d.place_projects(width, height, o, &parts),
+            None => Vec::new(),
+        });
         let w = d.downgrade();
         search.connect_search_changed(move |_| {
             if let Some(d) = w.upgrade() {
@@ -248,6 +279,7 @@ impl StartDrop {
         stack.connect_visible_child_name_notify(move |st| {
             if let Some(d) = w.upgrade() {
                 let on = st.visible_child_name().as_deref() == Some("projects");
+                d.inner.root.queue_allocate();
                 d.inner.search.set_key_capture_widget(on.then_some(&d.inner.window));
             }
         });
@@ -260,7 +292,82 @@ impl StartDrop {
             glib::Propagation::Proceed
         });
         d.refresh();
+        // meniscus's number for this drop: it is presented next
+        let w = d.downgrade();
+        let n = crate::fit::number(move |o| {
+            if let Some(d) = w.upgrade() {
+                d.set_outline(o);
+            }
+        });
+        window.connect_destroy(move |_| crate::fit::forget(n));
         d
+    }
+
+    /// The curve meniscus draws this drop in: every page is laid out inside it.
+    fn set_outline(&self, o: Outline) {
+        self.inner.outline.set(Some(o));
+        self.inner.root.set_outline(o);
+        let mut c = self.inner.stack.first_child();
+        while let Some(page) = c {
+            if let Ok(p) = page.clone().downcast::<Place>() {
+                p.set_outline(o);
+            }
+            c = page.next_sibling();
+        }
+    }
+
+    /// The pages fill the drop; the status line goes where the page in front
+    /// left room for it (as narrow as its text).
+    fn place_root(&self, w: f64, h: f64, o: Outline) -> Vec<(gtk::Widget, Rect)> {
+        let i = &self.inner;
+        let mut out = vec![(i.stack.clone().upcast(), Rect { x: 0.0, y: 0.0, w, h })];
+        if i.status.is_visible() {
+            let line = if i.stack.visible_child_name().as_deref() == Some("projects") {
+                layout::start_with(w, h, o, i.placed.borrow().len(), true).status
+            } else {
+                layout::inset(w, h, o, true).1
+            };
+            if let Some(r) = line {
+                let (_, nat, _, _) = i.status.measure(gtk::Orientation::Horizontal, -1);
+                let pw = (f64::from(nat) + 2.0).min(r.w);
+                out.push((i.status.clone().upcast(), Rect { x: r.x + (r.w - pw) / 2.0, w: pw, ..r }));
+            }
+        }
+        out
+    }
+
+    /// Lay every page out again (the status line came or went).
+    fn relayout(&self) {
+        self.inner.root.queue_allocate();
+        let mut c = self.inner.stack.first_child();
+        while let Some(page) = c {
+            page.queue_allocate();
+            if let Some(inner) = page.first_child() {
+                inner.queue_allocate();
+            }
+            c = page.next_sibling();
+        }
+        self.inner.page.queue_allocate();
+    }
+
+    /// The projects page: title, search, beads and buttons from `layout::start`.
+    fn place_projects(&self, w: f64, h: f64, o: Outline, parts: &(gtk::WindowHandle, gtk::SearchEntry, gtk::Box)) -> Vec<(gtk::Widget, Rect)> {
+        let i = &self.inner;
+        let placed = i.placed.borrow();
+        let l = layout::start_with(w, h, o, placed.len(), i.status.is_visible());
+        let mut out: Vec<(gtk::Widget, Rect)> =
+            vec![(parts.0.clone().upcast(), l.title), (parts.1.clone().upcast(), l.search), (parts.2.clone().upcast(), l.buttons)];
+        if i.empty.is_visible() {
+            out.push((i.empty.clone().upcast(), l.bead_area));
+        } else if l.scroll {
+            out.push((i.scroll.clone().upcast(), l.bead_area));
+        } else {
+            for (b, c) in placed.iter().zip(&l.beads) {
+                let cell = Rect { x: c.x - START_PITCH / 2.0, y: c.y - c.r, w: START_PITCH, h: 2.0 * c.r + LABEL_H };
+                out.push((b.clone().upcast(), cell));
+            }
+        }
+        out
     }
 
     pub fn downgrade(&self) -> WeakDrop {
@@ -288,7 +395,18 @@ impl StartDrop {
         if let Some(old) = st.child_by_name(name) {
             st.remove(&old);
         }
-        st.add_named(page, Some(name));
+        // a page of plain boxes goes in the biggest rectangle inside the curve
+        let page = page.clone().upcast::<gtk::Widget>();
+        let inset = Place::new({
+            let page = page.clone();
+            let status = self.inner.status.clone();
+            move |w, h, o| vec![(page.clone(), layout::inset(w, h, o, status.is_visible()).0)]
+        });
+        inset.add(&page);
+        if let Some(o) = self.inner.outline.get() {
+            inset.set_outline(o);
+        }
+        st.add_named(&inset, Some(name));
         st.set_visible_child_name(name);
     }
 
@@ -318,6 +436,7 @@ impl StartDrop {
         let l = &self.inner.status;
         l.set_text(text.unwrap_or(""));
         l.set_visible(text.is_some());
+        self.relayout();
         if error {
             l.add_css_class("bad");
         } else {
@@ -342,22 +461,30 @@ impl StartDrop {
     }
 
     fn fill(&self) {
-        let flow = &self.inner.flow;
-        flow.remove_all();
-        let q = self.inner.search.text();
-        let all = self.inner.beads.borrow().clone();
-        let shown: Vec<_> = all.iter().filter(|b| filter_matches(b, &q)).collect();
-        for b in &shown {
-            flow.insert(&self.bead_widget(b), -1);
+        let i = &self.inner;
+        i.flow.remove_all();
+        for b in i.placed.borrow_mut().drain(..) {
+            i.page.remove(&b);
         }
+        let q = i.search.text();
+        let all = i.beads.borrow().clone();
+        let shown: Vec<_> = all.iter().filter(|b| filter_matches(b, &q)).collect();
+        let mut placed = Vec::new();
+        for b in &shown {
+            i.flow.insert(&self.bead_widget(b), -1);
+            let p = self.bead_widget(b);
+            i.page.add(&p);
+            placed.push(p);
+        }
+        *i.placed.borrow_mut() = placed;
         let empty = match (all.is_empty(), shown.is_empty()) {
             (true, _) => Some("No projects yet. Open a folder or connect to a server to start."),
             (false, true) => Some("Nothing matches"),
             _ => None,
         };
-        self.inner.empty.set_text(empty.unwrap_or(""));
-        self.inner.empty.set_visible(empty.is_some());
-        self.inner.scroll.set_visible(empty.is_none());
+        i.empty.set_text(empty.unwrap_or(""));
+        i.empty.set_visible(empty.is_some());
+        i.page.queue_allocate();
     }
 
     fn bead_widget(&self, b: &BeadInfo) -> gtk::Button {
@@ -366,14 +493,18 @@ impl StartDrop {
             (Some(h), true) => Some(h.as_str()),
             (None, true) => None,
         };
-        let btn = bead_button(&b.name, sub);
+        let btn = small_bead(&b.name, sub);
         if b.host.is_some() {
             btn.add_css_class("server");
         }
         if !b.found {
             btn.add_css_class("missing");
         }
-        btn.set_tooltip_text(Some(&where_text(&b.loc)));
+        let tip = match sub {
+            Some("Not found") => format!("Not found: {}", where_text(&b.loc)),
+            _ => where_text(&b.loc),
+        };
+        btn.set_tooltip_text(Some(&tip));
         let (w, info) = (self.downgrade(), b.clone());
         btn.connect_clicked(move |_| {
             if let Some(d) = w.upgrade() {
@@ -437,7 +568,11 @@ impl StartDrop {
         let all = self.inner.beads.borrow();
         let q = self.inner.search.text();
         let i = all.iter().filter(|b| filter_matches(b, &q)).position(|b| b.loc == *loc)?;
-        self.inner.flow.child_at_index(i as i32)?.child()?.downcast().ok()
+        if self.inner.scroll.is_child_visible() {
+            self.inner.flow.child_at_index(i as i32)?.child()?.downcast().ok()
+        } else {
+            self.inner.placed.borrow().get(i).cloned()
+        }
     }
 
     /// Remove a project from the recent list (its files are left alone).
@@ -536,6 +671,30 @@ pub fn bead_button(name: &str, sub: Option<&str>) -> gtk::Button {
     }
     let b = gtk::Button::builder().child(&col).build();
     b.add_css_class("project-bead");
+    b
+}
+
+/// A project bead for the start drop's rows: the orb (`START_BEAD_R`) and one
+/// line under it (`LABEL_H`). The host or "Not found" is in the tooltip
+/// (`where_text`) and the bead's look (`server`, `missing`).
+fn small_bead(name: &str, sub: Option<&str>) -> gtk::Button {
+    let letter: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    let orb = gtk::Label::new(Some(&letter));
+    orb.add_css_class("orb");
+    orb.set_halign(gtk::Align::Center);
+    let l = gtk::Label::new(Some(name));
+    l.add_css_class("bead-name");
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_max_width_chars(10);
+    let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    col.append(&orb);
+    col.append(&l);
+    let b = gtk::Button::builder().child(&col).build();
+    b.add_css_class("project-bead");
+    b.add_css_class("small");
+    if let Some(sub) = sub {
+        b.update_property(&[gtk::accessible::Property::Description(sub)]);
+    }
     b
 }
 

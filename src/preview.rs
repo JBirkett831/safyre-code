@@ -331,6 +331,9 @@ impl Preview {
         };
         p.wire(&reload);
         p.show(source);
+        // meniscus numbers this drop too: keep the count right
+        let n = crate::fit::number(|_| {});
+        p.inner.window.connect_destroy(move |_| crate::fit::forget(n));
         p.inner.window.present();
         p
     }

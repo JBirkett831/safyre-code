@@ -77,3 +77,41 @@ pub fn shoot(app: &gtk::Application, dir: &str, name: &str) {
         }
     }
 }
+
+/// Drop-shape commands both checks share:
+///   winsize <w> <h>    ask every window for this size
+///   shape <a> <b> <n>  lay every drop out for this outline (as a meniscus `shape` line would)
+///   outline            print each window's size and the outline it lays out for
+pub fn drop_cmd(cmd: &str, arg: &str) -> bool {
+    let nums: Vec<f64> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let windows = || gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).filter(|w| w.is_visible());
+    fn places(w: &gtk::Widget, out: &mut Vec<safyre_code::fit::Place>) {
+        if let Ok(p) = w.clone().downcast::<safyre_code::fit::Place>() {
+            out.push(p);
+        }
+        let mut c = w.first_child();
+        while let Some(ch) = c {
+            places(&ch, out);
+            c = ch.next_sibling();
+        }
+    }
+    match (cmd, nums.as_slice()) {
+        ("winsize", [w, h]) => windows().for_each(|win| win.set_default_size(*w as i32, *h as i32)),
+        ("shape", [a, b, n]) => {
+            for win in windows() {
+                let mut v = Vec::new();
+                places(win.upcast_ref(), &mut v);
+                v.iter().for_each(|p| p.set_outline(safyre_code::layout::Outline { a: *a, b: *b, n: *n }));
+            }
+        }
+        ("outline", _) => {
+            for win in windows() {
+                let mut v = Vec::new();
+                places(win.upcast_ref(), &mut v);
+                eprintln!("outline {:?} {}x{} {:?}", win.title(), win.width(), win.height(), v.first().and_then(|p| p.outline()));
+            }
+        }
+        _ => return false,
+    }
+    true
+}

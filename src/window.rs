@@ -1,13 +1,16 @@
-//! One project drop: header (● name (host), ▶ Run, ⟳ Preview), then
-//! files | editor tabs | Claude above the terminal, in `gtk::Paned`s whose
-//! sizes and visibility are remembered per project. Undecorated: meniscus
-//! draws the drop (as SafNet's `window.rs`).
+//! One project drop: a glass bar (● name (host), ▶ Run, ⟳ Preview and the
+//! open files as tab beads), then files | code | AI above the terminal,
+//! each placed by `layout::project` inside meniscus's outline. Pane sizes
+//! (dragged on the gaps between panes) and visibility are remembered per
+//! project. Undecorated: meniscus draws the drop (as SafNet's `window.rs`).
 
-use crate::claude::ClaudePanel;
+use crate::ai::{self, AiPanel};
 use crate::editor::view::{CloseState, EditorTabs};
+use crate::fit::Place;
 use crate::fs::ProjectFs;
 use crate::jump::Jump;
 use crate::keys::{self, Mods, Shortcut};
+use crate::layout::{self, AiState, Circle, GAP, ProjectInput, ProjectLayout, Rect};
 use crate::location::Location;
 use crate::lsp::Lsp;
 use crate::preview::PreviewButton;
@@ -23,7 +26,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Pane sizes and open tabs reach `projects.json` this long after a change.
 const SAVE_AFTER: Duration = Duration::from_millis(800);
@@ -40,7 +43,7 @@ pub struct Shared {
 pub enum Pane {
     Files = 0,
     Terminal = 1,
-    Claude = 2,
+    Ai = 2,
 }
 
 // ---- pure helpers ----
@@ -48,17 +51,6 @@ pub enum Pane {
 /// The header line: "name" and, on a server, "(host)".
 pub fn header_text(loc: &Location) -> (String, Option<String>) {
     (loc.display_name(), loc.host().map(|h| format!("({h})")))
-}
-
-/// Size of the end (right/bottom) pane of a `Paned` `total` px long, from its
-/// handle position (the handle counts as part of the end pane).
-pub fn end_size(total: i32, position: i32) -> i32 {
-    (total - position).max(0)
-}
-
-/// Handle position that gives the end pane `size`, keeping 80 px for the start.
-pub fn end_position(total: i32, size: i32) -> i32 {
-    (total - size).clamp(80.min(total), total.max(0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,12 +96,12 @@ impl Layout {
     }
 }
 
-/// The drop's layout. No `claude` here: no Claude pane and no Super+L.
-pub fn layout(claude: bool) -> Layout {
+/// The drop's layout. No AI tool here (and none chosen): no AI pane and no Super+L.
+pub fn layout(ai: bool) -> Layout {
     let mut l = Layout { panes: vec![Pane::Files, Pane::Terminal], toggles: vec![Shortcut::ToggleFiles, Shortcut::ToggleTerminal] };
-    if claude {
-        l.panes.push(Pane::Claude);
-        l.toggles.push(Shortcut::ToggleClaude);
+    if ai {
+        l.panes.push(Pane::Ai);
+        l.toggles.push(Shortcut::ToggleAi);
     }
     l
 }
@@ -138,16 +130,38 @@ struct Inner {
     search: SearchPanel,
     jump: Jump,
     terminals: Terminals,
-    /// None when there is no `claude` here (no pane, no Super+L).
-    claude: Option<ClaudePanel>,
+    /// None when there is no AI tool here (no pane, no Super+L).
+    ai: Option<AiPanel>,
+    /// The AI panel looked and found nothing (and none chosen): hidden.
+    ai_off: Rc<Cell<bool>>,
     /// Language servers for the tabs (none installed: does nothing).
     lsp: Lsp,
     layout: Layout,
     slots: [gtk::Box; 3],
-    /// files | rest, editor | Claude, top | terminal
-    side: gtk::Paned,
-    main: gtk::Paned,
-    outer: gtk::Paned,
+    /// The code pane (editor tabs).
+    editor: gtk::Box,
+    /// Everything in the drop, placed by `layout::project`.
+    place: Place,
+    bar: gtk::WindowHandle,
+    /// One per open tab, in the bar.
+    beads: RefCell<Vec<gtk::Button>>,
+    /// The tab in front's name (and its ×), under its bead.
+    tab_name: gtk::Box,
+    tab_label: gtk::Label,
+    /// Shown when a shown AI pane has no room.
+    ai_bead: gtk::Box,
+    /// When the AI terminal's text last changed (the minimized bead pulses for 2 s after).
+    ai_changed: Cell<Instant>,
+    pulse: RefCell<Option<glib::SourceId>>,
+    /// The AI state `sync_pulse` last ran for.
+    ai_seen: Cell<Option<AiState>>,
+    /// The gaps right of files, left of the AI and above the terminal: drag to resize.
+    dividers: [gtk::Box; 3],
+    /// The layout last placed, and what it was asked (for drags and the tab name).
+    last: RefCell<Option<ProjectLayout>>,
+    last_input: Cell<Option<ProjectInput>>,
+    /// A divider drag: which one, and the pane size when it started.
+    dragging: Cell<Option<(Pane, f64)>>,
     run: gtk::Button,
     preview: gtk::Button,
     /// ▶ Run and ⟳ Preview behind those beads.
@@ -159,8 +173,6 @@ struct Inner {
     /// Follows outside changes while the window is open.
     watcher: RefCell<Option<Watcher>>,
     panes: RefCell<Panes>,
-    /// main / outer got their saved size once the window had a size.
-    placed: [Cell<bool>; 2],
     /// The owner chose to close (or nothing needed asking).
     closing: Cell<bool>,
     save_timer: RefCell<Option<glib::SourceId>>,
@@ -191,41 +203,81 @@ impl ProjectWindow {
         let tabs = EditorTabs::new(fs.clone(), shared.rec.clone(), loc.clone());
         let tree = FileTree::new(fs.clone(), tabs.clone(), &root, remote);
 
-        // header
+        // the glass bar: ● name (host) ▶ ⟳ on the left, tab beads (placed over it) on the right
         let (name, host) = header_text(&loc);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        header.add_css_class("project-header");
+        let controls = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        controls.add_css_class("bar-controls");
+        // the bar's 12 px padding and 8 px before the first bead
+        controls.set_size_request((layout::BAR_CONTROLS_W - 20.0) as i32, -1);
+        controls.set_hexpand(false);
         let dot = gtk::Label::new(Some("●"));
         dot.add_css_class("project-dot");
         let title = gtk::Label::new(Some(&name));
         title.add_css_class("project-name");
-        header.append(&dot);
-        header.append(&title);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        controls.append(&dot);
+        controls.append(&title);
         if let Some(h) = host {
             let l = gtk::Label::new(Some(&h));
             l.add_css_class("dim");
-            header.append(&l);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            l.set_max_width_chars(10);
+            controls.append(&l);
         }
+        let run = gtk::Button::with_label("▶");
+        run.set_tooltip_text(Some("Run this project. Right-click for more."));
+        run.update_property(&[gtk::accessible::Property::Label("Run")]);
+        let preview = gtk::Button::with_label("⟳");
+        preview.set_tooltip_text(Some("Preview the site"));
+        preview.update_property(&[gtk::accessible::Property::Label("Preview")]);
+        for b in [&run, &preview] {
+            b.add_css_class("bar-button");
+            controls.append(b);
+        }
+        let bar_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        bar_row.add_css_class("glass-bar");
+        bar_row.append(&controls);
+        let bar = gtk::WindowHandle::new();
+        bar.set_child(Some(&bar_row));
+        // under the bar, in the code pane's top line: server notes on the right
         let note = gtk::Label::new(None);
         note.add_css_class("dim");
         note.set_visible(false);
-        note.set_xalign(0.0);
-        header.append(&note);
+        note.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let sign_in = gtk::Button::with_label("Sign in…");
         sign_in.add_css_class("bead");
         sign_in.set_visible(false);
-        header.append(&sign_in);
+        let code_head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        code_head.add_css_class("code-head");
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
-        header.append(&spacer);
-        let run = gtk::Button::with_label("▶ Run");
-        let preview = gtk::Button::with_label("⟳ Preview");
-        for b in [&run, &preview] {
-            b.add_css_class("bead");
-            header.append(b);
-        }
-        let handle = gtk::WindowHandle::new();
-        handle.set_child(Some(&header));
+        code_head.append(&spacer);
+        code_head.append(&note);
+        code_head.append(&sign_in);
+        let tab_label = gtk::Label::new(None);
+        tab_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let tab_x = gtk::Button::with_label("×");
+        tab_x.add_css_class("tab-close");
+        tab_x.set_tooltip_text(Some("Close this file"));
+        tab_x.update_property(&[gtk::accessible::Property::Label("Close this file")]);
+        let tab_name = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        tab_name.add_css_class("tab-name");
+        // a long name in a narrow code pane is cut at the pill's edge
+        tab_name.set_overflow(gtk::Overflow::Hidden);
+        tab_name.append(&tab_label);
+        tab_name.append(&tab_x);
+        let ai_bead = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        ai_bead.add_css_class("ai-bead");
+        ai_bead.set_focusable(true);
+        let dividers = [("col-resize", "files"), ("col-resize", "ai"), ("row-resize", "terminal")].map(|(cursor, what)| {
+            let d = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            d.add_css_class("divider");
+            d.set_cursor_from_name(Some(cursor));
+            d.set_tooltip_text(Some(&format!("Drag to resize the {what} pane")));
+            d
+        });
 
         // panes
         let slot = |class: &str| {
@@ -246,6 +298,7 @@ impl ProjectWindow {
         files_stack.set_visible_child_name("files");
         files.append(&files_stack);
         let editor = slot("editor-pane");
+        editor.append(&code_head);
         let empty = gtk::Label::new(Some("No file open"));
         empty.add_css_class("placeholder");
         let editor_stack = gtk::Stack::new();
@@ -255,29 +308,52 @@ impl ProjectWindow {
         editor.append(&editor_stack);
         // the pane lives as long as the drop: a safe parent for the popover
         let jump = Jump::new(&editor, tabs.clone(), &root, shell);
-        let layout = layout(crate::claude::local_available());
+        let layout = layout(ai::panel_wanted(remote, &ai::local_tools(), project.ai.as_ref()));
         let conn = loc.host().map(Conn::new);
         let terminals = Terminals::new(&loc, conn.clone());
         let lsp = Lsp::new(&loc, conn.clone(), &root, &tabs);
         let terminal = slot("terminal-pane");
         terminal.append(&terminals.widget());
-        let claude = slot("claude-pane");
+        let ai_slot = slot("ai-pane");
         let runner = Run::new(&run, &loc, conn.clone(), fs.clone(), &root, shared.store.clone(), terminals.clone());
         let previewer = PreviewButton::new(&preview, &loc, conn.clone(), fs.clone(), &root, runner.clone(), &tabs);
-        let panel = layout.has(Pane::Claude).then(|| ClaudePanel::new(&loc, conn));
-        let main = paned(gtk::Orientation::Horizontal, &editor, &claude);
-        match &panel {
-            Some(p) => claude.append(&p.widget()),
-            // no Claude here: the editor has the whole width
-            None => main.set_end_child(None::<&gtk::Widget>),
+        let place = Place::new(|_, _, _| Vec::new());
+        place.add_css_class("drop");
+        let ai_off = Rc::new(Cell::new(false));
+        let panel = layout.has(Pane::Ai).then(|| {
+            let (store, at) = (shared.store.clone(), loc.clone());
+            let remember = move |c: ai::AiChoice| {
+                let mut s = store.borrow_mut();
+                if let Some(p) = s.get_mut(&at) {
+                    p.ai = Some(c);
+                }
+                if let Err(e) = s.save() {
+                    eprintln!("safyre-code: saving the project list: {e:#}");
+                }
+            };
+            let (off, place) = (ai_off.clone(), place.downgrade());
+            let none = move || {
+                off.set(true);
+                if let Some(p) = place.upgrade() {
+                    p.queue_allocate();
+                }
+            };
+            AiPanel::new(&loc, conn, project.ai.clone(), remember, none)
+        });
+        if let Some(p) = &panel {
+            ai_slot.append(&p.widget());
         }
-        let side = paned(gtk::Orientation::Horizontal, &files, &main);
-        side.set_resize_start_child(false);
-        side.set_resize_end_child(true);
-        let outer = paned(gtk::Orientation::Vertical, &side, &terminal);
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        body.append(&handle);
-        body.append(&outer);
+        let children: [&gtk::Widget; 6] =
+            [bar.upcast_ref(), files.upcast_ref(), editor.upcast_ref(), ai_slot.upcast_ref(), terminal.upcast_ref(), ai_bead.upcast_ref()];
+        for c in children {
+            c.set_overflow(gtk::Overflow::Hidden);
+            place.add(c);
+        }
+        for d in &dividers {
+            place.add(d);
+        }
+        // over the bar and the code pane
+        place.add(&tab_name);
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -286,7 +362,7 @@ impl ProjectWindow {
             .default_height(780)
             // meniscus draws the drop: no title strip.
             .decorated(false)
-            .child(&body)
+            .child(&place)
             .build();
         crate::style::adopt(&window);
 
@@ -302,13 +378,25 @@ impl ProjectWindow {
                 search,
                 jump,
                 terminals,
-                claude: panel,
+                ai: panel,
+                ai_off,
                 lsp,
                 layout,
-                slots: [files, terminal, claude],
-                side,
-                main,
-                outer,
+                slots: [files, terminal, ai_slot],
+                editor,
+                place: place.clone(),
+                bar,
+                beads: RefCell::new(Vec::new()),
+                tab_name,
+                tab_label,
+                ai_bead,
+                ai_changed: Cell::new(Instant::now() - ai::ACTIVE_FOR),
+                pulse: RefCell::new(None),
+                ai_seen: Cell::new(None),
+                dividers,
+                last: RefCell::new(None),
+                last_input: Cell::new(None),
+                dragging: Cell::new(None),
                 run,
                 preview,
                 runner,
@@ -317,7 +405,6 @@ impl ProjectWindow {
                 sign_in,
                 watcher: RefCell::new(None),
                 panes: RefCell::new(project.panes.clone()),
-                placed: [Cell::new(false), Cell::new(false)],
                 closing: Cell::new(false),
                 save_timer: RefCell::new(None),
                 asking: glib::WeakRef::new(),
@@ -330,8 +417,61 @@ impl ProjectWindow {
                 eprintln!("safyre-code: saving the project list: {e:#}");
             }
         }
-        me.inner.side.set_position(project.panes.files);
-        me.show_panes();
+        let w = Rc::downgrade(&me.inner);
+        place.set_placer(move |width, height, outline| match w.upgrade() {
+            Some(inner) => ProjectWindow { inner }.place(width, height, outline),
+            None => Vec::new(),
+        });
+        let w = Rc::downgrade(&me.inner);
+        tab_x.connect_clicked(move |_| {
+            if let Some(inner) = w.upgrade() {
+                inner.tabs.act(Shortcut::CloseTab);
+            }
+        });
+        if let Some(a) = &me.inner.ai {
+            let w = Rc::downgrade(&me.inner);
+            a.connect_output(move || {
+                if let Some(inner) = w.upgrade() {
+                    inner.ai_changed.set(Instant::now());
+                }
+            });
+            let w = Rc::downgrade(&me.inner);
+            a.minimize_button().connect_clicked(move |_| {
+                if let Some(inner) = w.upgrade() {
+                    ProjectWindow { inner }.set_ai_state(AiState::Minimized);
+                }
+            });
+        }
+        // the bead: click to open the panel again
+        let click = gtk::GestureClick::new();
+        let w = Rc::downgrade(&me.inner);
+        click.connect_released(move |_, _, _, _| {
+            if let Some(inner) = w.upgrade() {
+                let me = ProjectWindow { inner };
+                if me.ai_state() == AiState::Minimized {
+                    me.set_ai_state(AiState::Shown);
+                }
+            }
+        });
+        me.inner.ai_bead.add_controller(click);
+        // the same from the keyboard: Enter or Space on the focused bead
+        let keys = gtk::EventControllerKey::new();
+        let w = Rc::downgrade(&me.inner);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk::gdk::Key;
+            if !matches!(key, Key::Return | Key::KP_Enter | Key::space) {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(inner) = w.upgrade() {
+                let me = ProjectWindow { inner };
+                if me.ai_state() == AiState::Minimized {
+                    me.set_ai_state(AiState::Shown);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        me.inner.ai_bead.add_controller(keys);
         me.wire(&editor_stack);
         me.restore_tabs(project, &root);
         me.watch(app, &root);
@@ -347,7 +487,13 @@ impl ProjectWindow {
         if remote {
             me.inner.runner.reopen();
         }
+        // reopened with the AI minimized: it never maps, yet it keeps running
+        if me.ai_state() == AiState::Minimized {
+            me.inner.ai.iter().for_each(AiPanel::start_if_idle);
+        }
         OPEN.with(|o| o.borrow_mut().push(me.clone()));
+        // the caller presents it next: meniscus's number for it
+        crate::fit::follow(me.inner.window.upcast_ref(), &place);
         me
     }
 
@@ -442,9 +588,9 @@ impl ProjectWindow {
         self.inner.terminals.clone()
     }
 
-    /// The Claude panel (None when there is no `claude` here).
-    pub fn claude(&self) -> Option<ClaudePanel> {
-        self.inner.claude.clone()
+    /// The AI panel (None when there is no AI tool here).
+    pub fn ai(&self) -> Option<AiPanel> {
+        self.inner.ai.clone()
     }
 
     /// Language servers for this drop's tabs.
@@ -460,6 +606,7 @@ impl ProjectWindow {
     pub fn set_note(&self, text: Option<&str>) {
         self.inner.note.set_visible(text.is_some());
         self.inner.note.set_text(text.unwrap_or(""));
+        self.inner.place.queue_allocate();
     }
 
     /// The header note showing now, if any.
@@ -471,8 +618,83 @@ impl ProjectWindow {
         self.inner.panes.borrow().shown[pane as usize]
     }
 
+    /// The AI panel's state now: none here, shown, hidden or a bead.
+    fn ai_state(&self) -> AiState {
+        let i = &self.inner;
+        let p = i.panes.borrow();
+        match (i.layout.has(Pane::Ai) && !i.ai_off.get(), p.shown[Pane::Ai as usize], p.ai_min) {
+            (false, _, _) => AiState::None,
+            (true, true, true) => AiState::Minimized,
+            (true, true, false) => AiState::Shown,
+            (true, false, _) => AiState::Hidden,
+        }
+    }
+
+    /// Put the AI panel in `to`. Only the placing changes: the terminal (its
+    /// session and scrollback) stays where it is.
+    fn set_ai_state(&self, to: AiState) {
+        let from = self.ai_state();
+        if from == to || from == AiState::None {
+            return;
+        }
+        {
+            let mut p = self.inner.panes.borrow_mut();
+            p.shown[Pane::Ai as usize] = to != AiState::Hidden;
+            p.ai_min = to == AiState::Minimized;
+        }
+        let had_focus = GtkWindowExt::focus(&self.inner.window).is_some_and(|f| f.is_ancestor(&self.inner.slots[Pane::Ai as usize]));
+        self.show_panes();
+        match to {
+            AiState::Shown => self.inner.ai.iter().for_each(AiPanel::focus),
+            AiState::Hidden | AiState::Minimized if had_focus => {
+                // the pane that had the keyboard hands it to the editor
+                if let Some(v) = self.inner.tabs.active_view() {
+                    v.grab_focus();
+                }
+            }
+            _ => {}
+        }
+        self.save_soon();
+    }
+
+    /// The bead pulses while the AI printed in the last 2 s; the timer only
+    /// runs while the panel is a bead.
+    fn sync_pulse(&self, minimized: bool) {
+        let i = &self.inner;
+        let tip = if minimized { "AI panel. Click to open it." } else { "Not enough room for the AI panel. Make the window bigger." };
+        i.ai_bead.set_tooltip_text(Some(tip));
+        i.ai_bead.update_property(&[gtk::accessible::Property::Label(if minimized { "AI panel (small). Open it" } else { "AI panel (not enough room)" })]);
+        if !minimized {
+            i.ai_bead.remove_css_class("pulse");
+            if let Some(id) = i.pulse.borrow_mut().take() {
+                id.remove();
+            }
+            return;
+        }
+        if i.pulse.borrow().is_some() {
+            return;
+        }
+        let me = Rc::downgrade(&self.inner);
+        let id = glib::timeout_add_local(PULSE_TICK, move || {
+            let Some(inner) = me.upgrade() else { return glib::ControlFlow::Break };
+            let on = ai::active(inner.ai_changed.get(), Instant::now());
+            // the glow itself breathes in CSS; this only says whether it shows
+            if on {
+                inner.ai_bead.add_css_class("pulse");
+            } else {
+                inner.ai_bead.remove_css_class("pulse");
+            }
+            glib::ControlFlow::Continue
+        });
+        *i.pulse.borrow_mut() = Some(id);
+    }
+
     pub fn toggle(&self, pane: Pane) {
-        if !self.inner.layout.has(pane) {
+        if pane == Pane::Ai {
+            self.set_ai_state(super_l(self.ai_state()));
+            return;
+        }
+        if !self.inner.layout.has(pane) || (pane == Pane::Ai && self.inner.ai_off.get()) {
             return;
         }
         let show = !self.shown(pane);
@@ -481,10 +703,10 @@ impl ProjectWindow {
         let had_focus = GtkWindowExt::focus(&self.inner.window).is_some_and(|f| f.is_ancestor(slot));
         self.show_panes();
         if show {
-            // a terminal or Claude shown by key gets the keyboard
+            // a terminal or the AI shown by key gets the keyboard
             match pane {
                 Pane::Terminal => self.inner.terminals.focus(),
-                Pane::Claude => self.inner.claude.iter().for_each(ClaudePanel::focus),
+                Pane::Ai => self.inner.ai.iter().for_each(AiPanel::focus),
                 Pane::Files => {}
             }
         } else if had_focus && let Some(v) = self.inner.tabs.active_view() {
@@ -494,21 +716,31 @@ impl ProjectWindow {
         self.save_soon();
     }
 
-    /// Set a pane's size in pixels (width; height for the terminal).
+    /// Set a pane's size in pixels (width; height for the terminal). The
+    /// layout keeps it inside the drop; the size asked for is remembered.
     pub fn set_pane_size(&self, pane: Pane, px: i32) {
-        let i = &self.inner;
-        match pane {
-            Pane::Files => i.side.set_position(px),
-            Pane::Claude => i.main.set_position(end_position(length(&i.main), px)),
-            Pane::Terminal => i.outer.set_position(end_position(length(&i.outer), px)),
+        {
+            let mut p = self.inner.panes.borrow_mut();
+            match pane {
+                Pane::Files => p.files = px,
+                Pane::Ai => p.ai = px,
+                Pane::Terminal => p.terminal = px,
+            }
         }
+        self.inner.place.queue_allocate();
+        self.save_soon();
+    }
+
+    /// The layout last placed (None before the drop had a size).
+    pub fn placed(&self) -> Option<ProjectLayout> {
+        self.inner.last.borrow().clone()
     }
 
     /// A key press anywhere in the drop. True when it was an app shortcut.
     pub fn key(&self, key: &str, mods: Mods) -> bool {
         let focus = GtkWindowExt::focus(&self.inner.window);
         let in_terminal = focus.is_some_and(|f| {
-            f.is_ancestor(&self.inner.slots[Pane::Terminal as usize]) || f.is_ancestor(&self.inner.slots[Pane::Claude as usize])
+            f.is_ancestor(&self.inner.slots[Pane::Terminal as usize]) || f.is_ancestor(&self.inner.slots[Pane::Ai as usize])
         });
         if let Some(e) = keys::text_edit(key, mods) {
             if !in_terminal {
@@ -521,15 +753,15 @@ impl ProjectWindow {
             }
         }
         match keys::route(in_terminal, key, mods) {
-            // a pane this drop doesn't have (no Claude here): the key isn't ours
-            Some(s @ (Shortcut::ToggleFiles | Shortcut::ToggleTerminal | Shortcut::ToggleClaude))
+            // a pane this drop doesn't have (no AI here): the key isn't ours
+            Some(s @ (Shortcut::ToggleFiles | Shortcut::ToggleTerminal | Shortcut::ToggleAi))
                 if !self.inner.layout.toggles.contains(&s) =>
             {
                 return false;
             }
             Some(Shortcut::ToggleFiles) => self.toggle(Pane::Files),
             Some(Shortcut::ToggleTerminal) => self.toggle(Pane::Terminal),
-            Some(Shortcut::ToggleClaude) => self.toggle(Pane::Claude),
+            Some(Shortcut::ToggleAi) => self.toggle(Pane::Ai),
             Some(Shortcut::FileJump) => self.inner.jump.toggle(),
             Some(Shortcut::ProjectSearch) => self.project_search(),
             None => return false,
@@ -558,6 +790,7 @@ impl ProjectWindow {
                         Status::SignedOut => w.set_note(Some(&format!("Not connected to {host}"))),
                     }
                     w.inner.sign_in.set_visible(s == Status::SignedOut);
+                    w.inner.place.queue_allocate();
                 };
                 Watcher::remote(app, conn, root, i.fs.clone(), i.tabs.clone(), i.tree.clone(), on_status)
             }
@@ -580,7 +813,7 @@ impl ProjectWindow {
     }
 
     /// The drop is going: stop following changes, end the terminals, Run
-    /// (here; a server's keeps going), the preview, Claude and the language
+    /// (here; a server's keeps going), the preview, the AI and the language
     /// servers.
     fn stop_watching(&self) {
         if let Some(w) = self.inner.watcher.borrow_mut().take() {
@@ -589,18 +822,219 @@ impl ProjectWindow {
         self.inner.terminals.stop();
         self.inner.runner.close();
         self.inner.previewer.stop();
-        if let Some(c) = &self.inner.claude {
+        if let Some(c) = &self.inner.ai {
             c.stop();
         }
         self.inner.lsp.stop();
+        if let Some(id) = self.inner.pulse.borrow_mut().take() {
+            id.remove();
+        }
     }
 
     fn show_panes(&self) {
+        self.inner.place.queue_allocate();
+    }
+
+    /// Where everything goes for this size and outline (the `Place`'s placer).
+    fn place(&self, w: f64, h: f64, outline: layout::Outline) -> Vec<(gtk::Widget, Rect)> {
         let i = &self.inner;
-        let shown = i.panes.borrow().shown;
-        for (n, (slot, pane)) in i.slots.iter().zip([Pane::Files, Pane::Terminal, Pane::Claude]).enumerate() {
-            slot.set_visible(shown[n] && i.layout.has(pane));
+        let p = i.panes.borrow().clone();
+        let ai = self.ai_state();
+        if i.ai_seen.replace(Some(ai)) != Some(ai) {
+            self.sync_pulse(ai == AiState::Minimized);
         }
+        let beads = i.beads.borrow().clone();
+        let selected = i.tabs.current().filter(|&n| n < beads.len());
+        let input = ProjectInput {
+            w,
+            h,
+            outline,
+            files_w: f64::from(p.files),
+            ai_w: f64::from(p.ai),
+            term_h: f64::from(p.terminal),
+            files: p.shown[Pane::Files as usize],
+            ai,
+            term: p.shown[Pane::Terminal as usize],
+            tabs: beads.len(),
+            selected,
+        };
+        let l = layout::project(&input);
+        i.last_input.set(Some(input));
+        let mut out: Vec<(gtk::Widget, Rect)> = vec![(i.bar.clone().upcast(), l.bar), (i.editor.clone().upcast(), l.code)];
+        let panes = [(Pane::Files, l.files), (Pane::Terminal, l.term), (Pane::Ai, l.ai)];
+        for (pane, r) in panes {
+            if let Some(r) = r {
+                out.push((i.slots[pane as usize].clone().upcast(), r));
+            }
+        }
+        if let Some(c) = l.ai_bead {
+            out.push((i.ai_bead.clone().upcast(), circle(&c)));
+        }
+        // the gaps between panes are the handles
+        let [df, da, dt] = &i.dividers;
+        if let Some(f) = l.files {
+            out.push((df.clone().upcast(), Rect { x: f.x + f.w, y: f.y, w: GAP, h: f.h }));
+        }
+        if l.ai.is_some() {
+            let c = l.code;
+            out.push((da.clone().upcast(), Rect { x: c.x + c.w, y: c.y, w: GAP, h: c.h }));
+        }
+        if let Some(t) = l.term {
+            out.push((dt.clone().upcast(), Rect { x: t.x, y: t.y - GAP, w: t.w, h: GAP }));
+        }
+        for n in l.tabs_shown.clone() {
+            if let (Some(b), Some(c)) = (beads.get(n), l.tab_beads.get(n)) {
+                out.push((b.clone().upcast(), circle(c)));
+            }
+        }
+        // the tab in front's name, under its bead in the code pane's top line
+        if let Some(c) = selected.filter(|n| l.tabs_shown.contains(n)).and_then(|n| l.tab_beads.get(n)) {
+            let note_w = if i.note.is_visible() || i.sign_in.is_visible() {
+                let (_, nat, _, _) = i.note.parent().map_or((0, 0, 0, 0), |h| h.measure(gtk::Orientation::Horizontal, -1));
+                f64::from(nat)
+            } else {
+                0.0
+            };
+            let (_, nat, _, _) = i.tab_name.measure(gtk::Orientation::Horizontal, -1);
+            let code = l.code;
+            let room = (code.w - 16.0 - note_w).max(0.0);
+            // +2: text measured at fractional scales can need a hair more than it says
+            let pw = (f64::from(nat) + 2.0).min(room);
+            let x = (c.x - pw / 2.0).clamp(code.x + 8.0, (code.x + 8.0 + room - pw).max(code.x + 8.0));
+            if pw >= 40.0 && code.h >= NAME_H + 8.0 {
+                out.push((i.tab_name.clone().upcast(), Rect { x, y: code.y + 3.0, w: pw, h: NAME_H }));
+            }
+        }
+        *i.last.borrow_mut() = Some(l);
+        out
+    }
+
+    /// The tabs changed: one bead per tab, the one in front marked, its name under it.
+    fn update_beads(&self) {
+        let i = &self.inner;
+        for b in i.beads.borrow_mut().drain(..) {
+            i.place.remove(&b);
+        }
+        let names = i.tabs.names();
+        let current = i.tabs.current();
+        let mut beads = Vec::new();
+        for (n, (name, unsaved)) in names.iter().enumerate() {
+            let b = gtk::Button::new();
+            b.add_css_class("tab-bead");
+            if current == Some(n) {
+                b.add_css_class("selected");
+            }
+            if *unsaved {
+                b.add_css_class("unsaved");
+            }
+            b.set_tooltip_text(Some(name));
+            let what = match (current == Some(n), *unsaved) {
+                (true, true) => format!("{name}, open in front, not saved"),
+                (true, false) => format!("{name}, open in front"),
+                (false, true) => format!("{name}, not saved"),
+                (false, false) => name.clone(),
+            };
+            b.update_property(&[gtk::accessible::Property::Label(&what)]);
+            let tabs = i.tabs.clone();
+            b.connect_clicked(move |_| tabs.select(n));
+            // middle-click closes
+            let middle = gtk::GestureClick::builder().button(2).build();
+            let tabs = i.tabs.clone();
+            middle.connect_released(move |g, _, _, _| {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                if let Some(p) = tabs.path_at(n) {
+                    tabs.close(&p);
+                }
+            });
+            b.add_controller(middle);
+            // before the name, which draws over the beads
+            b.insert_before(&i.place, Some(&i.tab_name));
+            beads.push(b);
+        }
+        *i.beads.borrow_mut() = beads;
+        match current.and_then(|n| names.get(n)) {
+            Some((name, unsaved)) => i.tab_label.set_text(&if *unsaved { format!("{name} •") } else { name.clone() }),
+            None => i.tab_label.set_text(""),
+        }
+        if let Some(p) = current.and_then(|n| i.tabs.path_at(n)) {
+            i.tab_label.set_tooltip_text(Some(&p));
+        }
+        i.place.queue_allocate();
+    }
+
+    /// Divider drags resize the panes beside them; the layout keeps them inside the drop.
+    fn wire_dividers(&self) {
+        let i = &self.inner;
+        let drag = gtk::GestureDrag::new();
+        let me = Rc::downgrade(&self.inner);
+        drag.connect_drag_begin(move |g, x, y| {
+            let Some(inner) = me.upgrade() else { return };
+            let last = inner.last.borrow();
+            let hit = |d: &gtk::Box| d.is_child_visible() && d.compute_bounds(&inner.place).is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
+            let start = last.as_ref().and_then(|l| {
+                let [df, da, dt] = &inner.dividers;
+                if hit(df) {
+                    l.files.map(|r| (Pane::Files, r.w))
+                } else if hit(da) {
+                    l.ai.map(|r| (Pane::Ai, r.w))
+                } else if hit(dt) {
+                    l.term.map(|r| (Pane::Terminal, r.h))
+                } else {
+                    None
+                }
+            });
+            inner.dragging.set(start);
+            if start.is_some() {
+                g.set_state(gtk::EventSequenceState::Claimed);
+            } else {
+                g.set_state(gtk::EventSequenceState::Denied);
+            }
+        });
+        let me = Rc::downgrade(&self.inner);
+        drag.connect_drag_update(move |_, dx, dy| {
+            let Some(inner) = me.upgrade() else { return };
+            let Some((pane, start)) = inner.dragging.get() else { return };
+            let (size, min) = match pane {
+                Pane::Files => (start + dx, layout::MIN_FILES_W),
+                Pane::Ai => (start - dx, layout::MIN_AI_W),
+                Pane::Terminal => (start - dy, layout::MIN_TERM_H),
+            };
+            let mut size = size.clamp(min, 4000.0);
+            // keep the size the layout will show, so dragging back moves at once
+            if let Some(mut inp) = inner.last_input.get() {
+                match pane {
+                    Pane::Files => inp.files_w = size,
+                    Pane::Ai => inp.ai_w = size,
+                    Pane::Terminal => inp.term_h = size,
+                }
+                let l = layout::project(&inp);
+                let shown = match pane {
+                    Pane::Files => l.files.map(|r| r.w),
+                    Pane::Ai => l.ai.map(|r| r.w),
+                    Pane::Terminal => l.term.map(|r| r.h),
+                };
+                size = shown.unwrap_or(size);
+            }
+            let px = size.round() as i32;
+            {
+                let mut p = inner.panes.borrow_mut();
+                match pane {
+                    Pane::Files => p.files = px,
+                    Pane::Ai => p.ai = px,
+                    Pane::Terminal => p.terminal = px,
+                }
+            }
+            inner.place.queue_allocate();
+        });
+        let me = Rc::downgrade(&self.inner);
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(inner) = me.upgrade()
+                && inner.dragging.take().is_some()
+            {
+                ProjectWindow { inner }.save_soon();
+            }
+        });
+        i.place.add_controller(drag);
     }
 
     fn wire(&self, editor_stack: &gtk::Stack) {
@@ -611,28 +1045,13 @@ impl ProjectWindow {
                 ProjectWindow { inner }.show_files();
             }
         });
-        // pane sizes: the end panes get their size once the window has one
-        for (n, p) in [i.main.clone(), i.outer.clone()].into_iter().enumerate() {
-            let me = Rc::downgrade(&self.inner);
-            p.connect_max_position_notify(move |p| {
-                let Some(inner) = me.upgrade() else { return };
-                // max-position starts at i32::MAX: wait for a real size
-                let total = length(p);
-                if !inner.placed[n].get() && total > 0 && p.max_position() < i32::MAX {
-                    inner.placed[n].set(true);
-                    let size = if n == 0 { inner.panes.borrow().claude } else { inner.panes.borrow().terminal };
-                    p.set_position(end_position(total, size));
-                }
-            });
-        }
-        for p in [&i.side, &i.main, &i.outer] {
-            let me = Rc::downgrade(&self.inner);
-            p.connect_position_notify(move |_| {
-                if let Some(inner) = me.upgrade() {
-                    ProjectWindow { inner }.note_sizes();
-                }
-            });
-        }
+        self.wire_dividers();
+        let me = Rc::downgrade(&self.inner);
+        i.tabs.connect_changed(move || {
+            if let Some(inner) = me.upgrade() {
+                ProjectWindow { inner }.update_beads();
+            }
+        });
         // open tabs are remembered as they change; the editor shows a hint when empty
         let nb = i.tabs.widget().downcast::<gtk::Notebook>().expect("tabs are a notebook");
         let update = {
@@ -710,27 +1129,6 @@ impl ProjectWindow {
         }
     }
 
-    /// A handle moved: remember sizes of panes that are showing.
-    fn note_sizes(&self) {
-        let i = &self.inner;
-        if i.closing.get() {
-            return;
-        }
-        let shown = |p: Pane| i.slots[p as usize].is_visible();
-        let mut panes = i.panes.borrow_mut();
-        if shown(Pane::Files) && i.side.position() > 0 {
-            panes.files = i.side.position();
-        }
-        if i.placed[0].get() && shown(Pane::Claude) && length(&i.main) > 0 {
-            panes.claude = end_size(length(&i.main), i.main.position());
-        }
-        if i.placed[1].get() && shown(Pane::Terminal) && length(&i.outer) > 0 {
-            panes.terminal = end_size(length(&i.outer), i.outer.position());
-        }
-        drop(panes);
-        self.save_soon();
-    }
-
     fn save_soon(&self) {
         if self.inner.closing.get() {
             return;
@@ -806,37 +1204,39 @@ impl ProjectWindow {
     }
 }
 
-/// A `Paned`'s length along its handle's direction.
-fn length(p: &gtk::Paned) -> i32 {
-    if p.orientation() == gtk::Orientation::Horizontal { p.width() } else { p.height() }
+/// How often the minimized bead's pulse is looked at.
+const PULSE_TICK: Duration = Duration::from_millis(450);
+
+/// Height of the tab name under the selected bead.
+const NAME_H: f64 = 22.0;
+
+/// What Super+L does to the AI panel.
+fn super_l(s: AiState) -> AiState {
+    match s {
+        AiState::Shown => AiState::Hidden,
+        AiState::Hidden | AiState::Minimized => AiState::Shown,
+        AiState::None => AiState::None,
+    }
 }
 
-fn paned(o: gtk::Orientation, start: &impl IsA<gtk::Widget>, end: &impl IsA<gtk::Widget>) -> gtk::Paned {
-    let p = gtk::Paned::new(o);
-    p.set_start_child(Some(start));
-    p.set_end_child(Some(end));
-    p.set_shrink_start_child(false);
-    p.set_shrink_end_child(false);
-    // window resizes go to the editor; side panes keep their size
-    p.set_resize_start_child(true);
-    p.set_resize_end_child(false);
-    p
+/// The square round a circle.
+fn circle(c: &Circle) -> Rect {
+    Rect { x: c.x - c.r, y: c.y - c.r, w: 2.0 * c.r, h: 2.0 * c.r }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
-    fn pane_sizes_round_trip() {
-        for (max, size) in [(900, 380), (600, 200), (1200, 0)] {
-            assert_eq!(end_size(max, end_position(max, size)), size);
-        }
-        // a saved size bigger than the window leaves the editor 80 px
-        assert_eq!(end_position(500, 900), 80);
-        assert_eq!(end_position(0, 300), 0);
-        assert_eq!(end_size(100, 150), 0);
+    fn super_l_cycle() {
+        use AiState::*;
+        assert_eq!(super_l(Shown), Hidden);
+        assert_eq!(super_l(super_l(Shown)), Shown);
+        assert_eq!(super_l(Minimized), Shown);
+        assert_eq!(super_l(Hidden), Shown);
+        assert_eq!(super_l(None), None);
     }
+
+    use super::*;
 
     #[test]
     fn close_asks_only_when_needed() {
@@ -852,15 +1252,15 @@ mod tests {
     }
 
     #[test]
-    fn no_local_claude_hides_panel() {
+    fn no_ai_tool_hides_panel() {
         let l = layout(false);
         assert_eq!(l.panes, [Pane::Files, Pane::Terminal]);
         assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal]);
-        assert!(!l.has(Pane::Claude));
+        assert!(!l.has(Pane::Ai));
         let l = layout(true);
-        assert_eq!(l.panes, [Pane::Files, Pane::Terminal, Pane::Claude]);
-        assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal, Shortcut::ToggleClaude]);
-        assert!(l.has(Pane::Claude));
+        assert_eq!(l.panes, [Pane::Files, Pane::Terminal, Pane::Ai]);
+        assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal, Shortcut::ToggleAi]);
+        assert!(l.has(Pane::Ai));
     }
 
     #[test]

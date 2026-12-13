@@ -14,7 +14,7 @@
 //!   type <text>           type into the open name box and press Enter
 //!   expand <row text>     open a folder row, e.g. `expand src/`
 //!   edit <text>           type into the editor at the cursor
-//!   open <path> | size <files|terminal|claude> <px> | close
+//!   open <path> | size <files|terminal|ai> <px> | close
 //!   hold                  keep running after the window closes (to look at what is left)
 //!   windows               print the open windows' titles
 //!   glow                  print which lines of the tab in front glow right now
@@ -22,10 +22,11 @@
 //!   term <text>           type into the terminal in front (\n = Enter, \f = Ctrl+L's byte)
 //!   termtext | terms      print the front terminal's screen / how many terminals
 //!   newterm | closeterm   + / × on the terminal tabs
-//!   focus <editor|terminal|claude>
-//!   claude                print the Claude panel's state (or that there is none)
-//!   claudetext            print the Claude panel's screen
-//!   claude-found <yes|no> <yes|no>   show what a server check found (claude, tmux)
+//!   focus <editor|terminal|ai>
+//!   ai                    print the AI panel's state (or that there is none)
+//!   aitext                print the AI panel's screen
+//!   ai-found <ids,or-none> <yes|no>  show what a server check found (tool ids, tmux)
+//!   ai-pick <tool id> | ai-other <command>   choose the AI tool as the menu does
 //!   run | runmenu | runstop | runchange   ▶ Run: press, right-click menu, Stop, Change command…
 //!   runx                  × on the Run tab
 //!   runstate | runtext    print Run's state/command/address / the Run tab's screen
@@ -186,7 +187,7 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     let pane = match p {
                         "files" => Pane::Files,
                         "terminal" => Pane::Terminal,
-                        _ => Pane::Claude,
+                        _ => Pane::Ai,
                     };
                     w.set_pane_size(pane, px.parse().expect("px"));
                 }
@@ -228,26 +229,30 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                 "closeterm" => w.terminals().close_current(),
                 "focus" => match arg {
                     "terminal" => w.terminals().focus(),
-                    "claude" => w.claude().iter().for_each(|c| c.focus()),
+                    "ai" => w.ai().iter().for_each(|c| c.focus()),
                     _ => {
                         if let Some(v) = w.tabs().active_view() {
                             v.grab_focus();
                         }
                     }
                 },
-                "claude" => eprintln!(
-                    "claude {:?} shown {} toggles {:?}",
-                    w.claude().map(|c| c.mode()),
-                    w.shown(Pane::Claude),
+                "ai" => eprintln!(
+                    "ai {:?} choice {:?} shown {} toggles {:?}",
+                    w.ai().map(|c| c.mode()),
+                    w.ai().and_then(|c| c.shown_choice()),
+                    w.shown(Pane::Ai),
                     w.layout().toggles
                 ),
-                "claudetext" => eprintln!("claudetext {:?}", w.claude().map(|c| screen(&c.terminal()))),
-                "claude-found" => {
+                "aitext" => eprintln!("aitext {:?}", w.ai().map(|c| screen(&c.terminal()))),
+                "ai-found" => {
                     let (c, t) = arg.split_once(' ').unwrap_or((arg, "yes"));
-                    if let Some(p) = w.claude() {
-                        p.found(safyre_code::claude::Found { claude: c == "yes", tmux: t == "yes" });
+                    if let Some(p) = w.ai() {
+                        let tools = safyre_code::ai::TOOLS.iter().map(|t| t.id).filter(|id| c.split(',').any(|x| x == *id)).collect();
+                        p.found(safyre_code::ai::Found { tools, tmux: t == "yes", ollama_models: Vec::new() });
                     }
                 }
+                "ai-pick" => w.ai().iter().for_each(|p| p.switch(safyre_code::ai::AiChoice::Tool(arg.into()))),
+                "ai-other" => w.ai().iter().for_each(|p| p.switch(safyre_code::ai::AiChoice::Other { command: arg.into() })),
                 "run" => w.runner().press(),
                 "runmenu" => w.runner().show_menu(),
                 "runstop" => w.runner().stop(),
@@ -266,11 +271,11 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                 "runstate" => {
                     let r = w.runner();
                     eprintln!(
-                        "runstate {:?} cmd {:?} url {:?} label {:?}",
+                        "runstate {:?} cmd {:?} url {:?} tip {:?}",
                         r.state(),
                         r.command(),
                         r.url(),
-                        w.run_button().label()
+                        w.run_button().tooltip_text()
                     );
                 }
                 "runtext" => eprintln!("runtext {:?}", w.runner().terminal().map(|t| screen(&t))),
@@ -392,6 +397,7 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     }
                     None => eprintln!("at nothing open"),
                 },
+                _ if common::drop_cmd(cmd, arg) => {}
                 _ => eprintln!("unknown command"),
             }
         }

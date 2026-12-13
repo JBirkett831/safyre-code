@@ -1,5 +1,5 @@
 //! Keyboard shortcuts. In the editor both Ctrl and Super work; inside
-//! terminals (and the Claude panel) Ctrl belongs to the terminal and app
+//! terminals (and the AI panel) Ctrl belongs to the terminal and app
 //! shortcuts work with Super only.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,7 +11,7 @@ pub enum Shortcut {
     FileJump,
     ToggleFiles,
     ToggleTerminal,
-    ToggleClaude,
+    ToggleAi,
     CloseTab,
     NextTab,
     PrevTab,
@@ -55,7 +55,7 @@ pub fn route(in_terminal: bool, key: &str, mods: Mods) -> Option<Shortcut> {
         (false, "p") => FileJump,
         (false, "b") => ToggleFiles,
         (false, "j") => ToggleTerminal,
-        (false, "l") => ToggleClaude,
+        (false, "l") => ToggleAi,
         (false, "w") => CloseTab,
         (false, "page_down") => NextTab,
         (false, "page_up") => PrevTab,
@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(route(true, "s", CTRL), None);
         assert_eq!(route(true, "F", CTRL_SHIFT), None);
         // in the editor Ctrl works too
-        assert_eq!(route(false, "l", CTRL), Some(ToggleClaude));
+        assert_eq!(route(false, "l", CTRL), Some(ToggleAi));
         assert_eq!(route(false, "s", CTRL), Some(Save));
         assert_eq!(route(false, "F", CTRL_SHIFT), Some(ProjectSearch));
         assert_eq!(route(false, "f", CTRL), Some(Find));
@@ -121,8 +121,8 @@ mod tests {
     #[test]
     fn route_super_l_toggles_claude_everywhere() {
         for t in [false, true] {
-            assert_eq!(route(t, "l", SUPER), Some(ToggleClaude));
-            assert_eq!(route(t, "L", SUPER), Some(ToggleClaude));
+            assert_eq!(route(t, "l", SUPER), Some(ToggleAi));
+            assert_eq!(route(t, "L", SUPER), Some(ToggleAi));
             assert_eq!(route(t, "b", SUPER), Some(ToggleFiles));
             assert_eq!(route(t, "j", SUPER), Some(ToggleTerminal));
             assert_eq!(route(t, "p", SUPER), Some(FileJump));

@@ -172,6 +172,11 @@ fn login_drop(app: &gtk::Application, host: &str, on_done: Box<dyn FnOnce(bool)>
         finish_login(&h, false);
         glib::Propagation::Stop
     });
+    if window.transient_for().is_none() {
+        // a drop of its own (no parent): meniscus numbers it
+        let n = crate::fit::number(|_| {});
+        window.connect_destroy(move |_| crate::fit::forget(n));
+    }
     window.present();
     start();
 }
