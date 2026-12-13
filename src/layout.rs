@@ -27,6 +27,8 @@ pub const MIN_TERM_W: f64 = 240.0;
 /// The terminal is at least this much narrower than the middle row, each side.
 pub const TERM_INSET: f64 = 24.0;
 pub const AI_BEAD_R: f64 = 14.0;
+/// How far the bead's shadow and pulse glow reach past its circle (style.css `.ai-bead`).
+pub const AI_BEAD_GLOW: f64 = 7.0;
 
 pub const TITLE_H: f64 = 44.0;
 pub const TITLE_W: f64 = 360.0;
@@ -896,6 +898,18 @@ mod tests {
                 .ai_bead
                 .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn bead_glow_stays_inside_the_drop() {
+        for n in [2.0, 3.0, 4.0] {
+            let o = Outline { a: 600.0, b: 390.0, n };
+            let bead = project(&ProjectInput { ai: AiState::Minimized, ..input(o) }).ai_bead.expect("bead");
+            // the circle plus its glow is inside the outline itself (margin 0)
+            let edge = Outline { a: o.a + MARGIN, ..o };
+            let edge = Outline { b: o.b + MARGIN, ..edge };
+            assert!(inside(&edge, W, H, bead.x, bead.y, bead.r + AI_BEAD_GLOW), "{n}: {bead:?}");
         }
     }
 

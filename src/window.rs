@@ -153,6 +153,8 @@ struct Inner {
     /// When the AI terminal's text last changed (the minimized bead pulses for 2 s after).
     ai_changed: Cell<Instant>,
     pulse: RefCell<Option<glib::SourceId>>,
+    /// The AI state `sync_pulse` last ran for.
+    ai_seen: Cell<Option<AiState>>,
     /// The gaps right of files, left of the AI and above the terminal: drag to resize.
     dividers: [gtk::Box; 3],
     /// The layout last placed, and what it was asked (for drags and the tab name).
@@ -390,6 +392,7 @@ impl ProjectWindow {
                 ai_bead,
                 ai_changed: Cell::new(Instant::now() - ai::ACTIVE_FOR),
                 pulse: RefCell::new(None),
+                ai_seen: Cell::new(None),
                 dividers,
                 last: RefCell::new(None),
                 last_input: Cell::new(None),
@@ -451,6 +454,24 @@ impl ProjectWindow {
             }
         });
         me.inner.ai_bead.add_controller(click);
+        // the same from the keyboard: Enter or Space on the focused bead
+        let keys = gtk::EventControllerKey::new();
+        let w = Rc::downgrade(&me.inner);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk::gdk::Key;
+            if !matches!(key, Key::Return | Key::KP_Enter | Key::space) {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(inner) = w.upgrade() {
+                let me = ProjectWindow { inner };
+                if me.ai_state() == AiState::Minimized {
+                    me.set_ai_state(AiState::Shown);
+                    return glib::Propagation::Stop;
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        me.inner.ai_bead.add_controller(keys);
         me.wire(&editor_stack);
         me.restore_tabs(project, &root);
         me.watch(app, &root);
@@ -617,10 +638,11 @@ impl ProjectWindow {
             p.shown[Pane::Ai as usize] = to != AiState::Hidden;
             p.ai_min = to == AiState::Minimized;
         }
+        let had_focus = GtkWindowExt::focus(&self.inner.window).is_some_and(|f| f.is_ancestor(&self.inner.slots[Pane::Ai as usize]));
         self.show_panes();
         match to {
             AiState::Shown => self.inner.ai.iter().for_each(AiPanel::focus),
-            AiState::Hidden | AiState::Minimized if from == AiState::Shown => {
+            AiState::Hidden | AiState::Minimized if had_focus => {
                 // the pane that had the keyboard hands it to the editor
                 if let Some(v) = self.inner.tabs.active_view() {
                     v.grab_focus();
@@ -814,7 +836,9 @@ impl ProjectWindow {
         let i = &self.inner;
         let p = i.panes.borrow().clone();
         let ai = self.ai_state();
-        self.sync_pulse(ai == AiState::Minimized);
+        if i.ai_seen.replace(Some(ai)) != Some(ai) {
+            self.sync_pulse(ai == AiState::Minimized);
+        }
         let beads = i.beads.borrow().clone();
         let selected = i.tabs.current().filter(|&n| n < beads.len());
         let input = ProjectInput {
@@ -1176,13 +1200,12 @@ impl ProjectWindow {
     }
 }
 
-/// Height of the tab name under the selected bead.
 /// How often the minimized bead's pulse is looked at.
 const PULSE_TICK: Duration = Duration::from_millis(450);
 
+/// Height of the tab name under the selected bead.
 const NAME_H: f64 = 22.0;
 
-/// The square round a circle.
 /// What Super+L does to the AI panel.
 fn super_l(s: AiState) -> AiState {
     match s {
@@ -1192,6 +1215,7 @@ fn super_l(s: AiState) -> AiState {
     }
 }
 
+/// The square round a circle.
 fn circle(c: &Circle) -> Rect {
     Rect { x: c.x - c.r, y: c.y - c.r, w: 2.0 * c.r, h: 2.0 * c.r }
 }
