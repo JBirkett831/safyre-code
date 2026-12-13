@@ -5,7 +5,7 @@ const SNIFF: usize = 8 * 1024;
 
 /// Decide how a file's bytes can be shown. Binary/Huge give empty text.
 pub fn classify(bytes: &[u8], stamp: Stamp) -> Loaded {
-    let empty = |kind| Loaded { text: String::new(), kind, stamp };
+    let empty = |kind| Loaded { text: String::new(), kind, stamp, read_only: false };
     if bytes.len() as u64 > HUGE {
         return empty(Kind::Huge);
     }
@@ -13,11 +13,12 @@ pub fn classify(bytes: &[u8], stamp: Stamp) -> Loaded {
         return empty(Kind::Binary);
     }
     match std::str::from_utf8(bytes) {
-        Ok(s) => Loaded { text: s.to_string(), kind: Kind::Text, stamp },
+        Ok(s) => Loaded { text: s.to_string(), kind: Kind::Text, stamp, read_only: false },
         Err(_) => Loaded {
             text: String::from_utf8_lossy(bytes).into_owned(),
             kind: Kind::Lossy,
             stamp,
+            read_only: false,
         },
     }
 }

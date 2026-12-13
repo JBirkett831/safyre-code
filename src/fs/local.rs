@@ -1,4 +1,4 @@
-use super::{classify::{classify, HUGE}, Entry, Kind, Loaded, ProjectFs, Stamp, SKIP};
+use super::{classify::{classify, HUGE}, sort_entries, Entry, Kind, Loaded, ProjectFs, Stamp, SKIP};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{Read, Write};
@@ -20,25 +20,23 @@ impl ProjectFs for LocalFs {
             let is_dir = e.path().is_dir(); // follows symlinks
             v.push(Entry { name: e.file_name().to_string_lossy().into_owned(), is_dir });
         }
-        v.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.name.cmp(&b.name))
-        });
+        sort_entries(&mut v);
         Ok(v)
     }
 
     fn read(&self, path: &str) -> Result<Loaded> {
         let file = fs::File::open(path).with_context(|| format!("reading {path}"))?;
         // stamp from the handle, before reading: never newer than the text we hold
-        let stamp = stamp_of(&file.metadata()?);
+        let meta = file.metadata()?;
+        let stamp = stamp_of(&meta);
+        // all write bits clear; a real access() check would need unsafe (good enough locally)
+        let read_only = meta.permissions().readonly();
         if stamp.size > HUGE {
-            return Ok(Loaded { text: String::new(), kind: Kind::Huge, stamp });
+            return Ok(Loaded { text: String::new(), kind: Kind::Huge, stamp, read_only });
         }
         let mut bytes = Vec::new();
         file.take(HUGE + 1).read_to_end(&mut bytes).with_context(|| format!("reading {path}"))?;
-        Ok(classify(&bytes, stamp))
+        Ok(Loaded { read_only, ..classify(&bytes, stamp) })
     }
 
     fn write(&self, path: &str, bytes: &[u8]) -> Result<Stamp> {
@@ -186,6 +184,9 @@ mod tests {
         fs::write(&f, b"plain").unwrap();
         let l = LocalFs.read(&s(&f)).unwrap();
         assert_eq!((l.kind, l.text.as_str()), (Kind::Text, "plain"));
+        assert!(!l.read_only);
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(LocalFs.read(&s(&f)).unwrap().read_only);
     }
 
     #[test]

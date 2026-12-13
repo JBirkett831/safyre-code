@@ -1,0 +1,443 @@
+//! File access on a server: plain POSIX shell scripts over one shared ssh
+//! connection. Every path goes through `quote::sh`; file contents travel on
+//! stdin/stdout, never on the command line. Scripts are small pure builders
+//! so their exact text is pinned by tests.
+//!
+//! Needs GNU-style `stat -c`, `find -newermt`/`-print0` and `head -c` on the
+//! server (any normal Linux). Ownership: copy mode and (where permitted)
+//! owner/group from the old file; `chown` failure is ignored (not root).
+use super::classify::{classify, HUGE};
+use super::{sort_entries, Entry, Kind, Loaded, ProjectFs, Stamp, SKIP};
+use crate::ssh::conn::{Conn, Runner, SshError};
+use crate::ssh::quote::sh;
+use anyhow::{bail, Context, Result};
+
+pub struct RemoteFs<R: Runner = Conn> {
+    run: R,
+}
+
+impl RemoteFs<Conn> {
+    pub fn new(conn: Conn) -> RemoteFs {
+        RemoteFs { run: conn }
+    }
+}
+
+impl<R: Runner> RemoteFs<R> {
+    pub fn with_runner(run: R) -> Self {
+        RemoteFs { run }
+    }
+
+    fn run_ok(&self, script: &str, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
+        let out = self.run.run(script, stdin)?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if msg.is_empty() { format!("exit code {}", out.status.code().unwrap_or(-1)) } else { msg };
+        Err(SshError::Remote(msg).into())
+    }
+}
+
+/// `stat` of `$f` as "secs[.nanos] size" (nanoseconds where stat has them).
+const STAT: &str = "stat -L -c '%.9Y %s' -- \"$f\" 2>/dev/null || stat -L -c '%Y %s' -- \"$f\"";
+
+pub(crate) fn list_script(dir: &str) -> String {
+    // d/f marker + name, each NUL-terminated: names may hold anything but NUL
+    format!(
+        "cd -- {} || exit 1; for f in * .[!.]* ..?*; do [ -e \"$f\" ] || [ -L \"$f\" ] || continue; \
+         if [ -d \"$f\" ]; then printf 'd\\000'; else printf 'f\\000'; fi; printf '%s\\000' \"$f\"; done",
+        sh(dir)
+    )
+}
+
+pub(crate) fn read_script(path: &str) -> String {
+    // header line "secs size writable", then the bytes (nothing if huge).
+    // Stat comes before the read, so the stamp is never newer than the text.
+    format!(
+        "f={}; [ -f \"$f\" ] || {{ echo \"not a file\" >&2; exit 2; }}; s=$({STAT}) || exit 1; \
+         if [ -w \"$f\" ]; then w=1; else w=0; fi; printf '%s %s\\n' \"$s\" \"$w\"; \
+         [ \"${{s##* }}\" -gt {HUGE} ] || head -c {} -- \"$f\"",
+        sh(path),
+        HUGE + 1
+    )
+}
+
+pub(crate) fn write_script(path: &str) -> String {
+    // contents on stdin -> temp file in the same folder -> mode/owner of the
+    // old file (or umask default) -> atomic mv. Follows a symlink so the link stays.
+    format!(
+        "f={}; if [ -L \"$f\" ]; then r=$(readlink -f -- \"$f\") && f=$r; fi; \
+         if [ -d \"$f\" ]; then echo \"is a folder\" >&2; exit 21; fi; \
+         d=${{f%/*}}; [ -n \"$d\" ] || d=/; \
+         t=$(mktemp \"$d/.safyre-save-XXXXXX\") || exit 1; \
+         if ! cat > \"$t\"; then rm -f -- \"$t\"; exit 1; fi; \
+         if [ -e \"$f\" ]; then \
+         chmod --reference=\"$f\" \"$t\" 2>/dev/null || chmod \"$(stat -c %a -- \"$f\")\" \"$t\" || {{ rm -f -- \"$t\"; exit 1; }}; \
+         chown --reference=\"$f\" \"$t\" 2>/dev/null; \
+         else chmod \"$(printf '%o' $((0666 & ~$(umask))))\" \"$t\" || {{ rm -f -- \"$t\"; exit 1; }}; fi; \
+         mv -f -- \"$t\" \"$f\" || {{ rm -f -- \"$t\"; exit 1; }}; {STAT}",
+        sh(path)
+    )
+}
+
+pub(crate) fn mkdir_script(path: &str) -> String {
+    format!("mkdir -- {}", sh(path))
+}
+
+pub(crate) fn rename_script(from: &str, to: &str) -> String {
+    format!(
+        "f={}; t={}; if [ -e \"$t\" ] || [ -L \"$t\" ]; then echo \"already exists\" >&2; exit 17; fi; mv -- \"$f\" \"$t\"",
+        sh(from),
+        sh(to)
+    )
+}
+
+pub(crate) fn remove_script(path: &str) -> String {
+    format!("rm -rf -- {}", sh(path))
+}
+
+pub(crate) fn stamp_script(path: &str) -> String {
+    format!("f={}; if [ -e \"$f\" ] || [ -L \"$f\" ]; then {STAT}; fi", sh(path))
+}
+
+fn secs_arg(s: Stamp) -> String {
+    format!("{}.{:09}", s.mtime_ns.div_euclid(1_000_000_000), s.mtime_ns.rem_euclid(1_000_000_000))
+}
+
+pub(crate) fn changed_script(root: &str, since: Stamp) -> String {
+    // the clock is read first: a file touched during the scan is reported
+    // twice at worst, never missed
+    let prune = SKIP.iter().map(|n| format!("-name {}", sh(n))).collect::<Vec<_>>().join(" -o ");
+    format!(
+        "[ -d {r} ] || exit 1; date +%s.%N; find {r} \\( -type d \\( {prune} \\) -prune \\) -o -type f -newermt @{} -print0 2>/dev/null; true",
+        secs_arg(since),
+        r = sh(root)
+    )
+}
+
+/// "1700000000.123456789 42" (fraction optional) -> Stamp.
+fn parse_secs(s: &str) -> Option<i64> {
+    let (secs, frac) = s.split_once('.').unwrap_or((s, ""));
+    let frac: String = frac.chars().chain("000000000".chars()).take(9).collect();
+    Some(secs.parse::<i64>().ok()? * 1_000_000_000 + frac.parse::<i64>().ok()?)
+}
+
+fn parse_stamp(s: &str) -> Result<Stamp> {
+    let mut it = s.split_whitespace();
+    let (Some(t), Some(size)) = (it.next(), it.next()) else { bail!("unexpected reply from server") };
+    Ok(Stamp {
+        mtime_ns: parse_secs(t).context("unexpected reply from server")?,
+        size: size.parse().context("unexpected reply from server")?,
+    })
+}
+
+fn need_abs(path: &str) -> Result<()> {
+    if !path.starts_with('/') || path == "/" {
+        bail!("refusing to act on {path:?}");
+    }
+    Ok(())
+}
+
+impl<R: Runner> ProjectFs for RemoteFs<R> {
+    fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+        let out = self.run_ok(&list_script(dir), None).with_context(|| format!("listing {dir}"))?;
+        let mut parts = out.split(|b| *b == 0);
+        let mut v = Vec::new();
+        while let (Some(kind), Some(name)) = (parts.next(), parts.next()) {
+            v.push(Entry { name: String::from_utf8_lossy(name).into_owned(), is_dir: kind == b"d" });
+        }
+        sort_entries(&mut v);
+        Ok(v)
+    }
+
+    fn read(&self, path: &str) -> Result<Loaded> {
+        let out = self.run_ok(&read_script(path), None).with_context(|| format!("reading {path}"))?;
+        let nl = out.iter().position(|b| *b == b'\n').context("unexpected reply from server")?;
+        let header = String::from_utf8_lossy(&out[..nl]);
+        let stamp = parse_stamp(&header)?;
+        let read_only = header.split_whitespace().nth(2) != Some("1");
+        if stamp.size > HUGE {
+            return Ok(Loaded { text: String::new(), kind: Kind::Huge, stamp, read_only });
+        }
+        Ok(Loaded { read_only, ..classify(&out[nl + 1..], stamp) })
+    }
+
+    fn write(&self, path: &str, bytes: &[u8]) -> Result<Stamp> {
+        let out = self.run_ok(&write_script(path), Some(bytes)).with_context(|| format!("saving {path}"))?;
+        parse_stamp(&String::from_utf8_lossy(&out))
+    }
+
+    fn create_dir(&self, path: &str) -> Result<()> {
+        self.run_ok(&mkdir_script(path), None).with_context(|| format!("creating {path}"))?;
+        Ok(())
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.run_ok(&rename_script(from, to), None).with_context(|| format!("renaming {from}"))?;
+        Ok(())
+    }
+
+    /// Deletes for good (`rm -rf`); the UI asks first.
+    fn remove(&self, path: &str) -> Result<()> {
+        need_abs(path)?;
+        self.run_ok(&remove_script(path), None).with_context(|| format!("deleting {path}"))?;
+        Ok(())
+    }
+
+    fn changed_since(&self, root: &str, since: Stamp) -> Result<(Vec<String>, Stamp)> {
+        need_abs(root)?;
+        let out = self.run_ok(&changed_script(root, since), None).context("checking for changes")?;
+        let nl = out.iter().position(|b| *b == b'\n').context("unexpected reply from server")?;
+        let now = parse_secs(String::from_utf8_lossy(&out[..nl]).trim()).context("unexpected reply from server")?;
+        let mut changed: Vec<String> = out[nl + 1..]
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect();
+        changed.sort();
+        Ok((changed, Stamp { mtime_ns: now.max(since.mtime_ns), size: 0 }))
+    }
+
+    fn stamp(&self, path: &str) -> Result<Option<Stamp>> {
+        let out = self.run_ok(&stamp_script(path), None).with_context(|| format!("checking {path}"))?;
+        let s = String::from_utf8_lossy(&out);
+        if s.trim().is_empty() { Ok(None) } else { parse_stamp(&s).map(Some) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ssh::conn::{Runner, SshError};
+    use std::process::{Command, Output, Stdio};
+    use std::io::Write;
+
+    /// Runs the script in a local `sh -c`: same quoting path, no network.
+    struct LocalSh;
+    impl Runner for LocalSh {
+        fn run(&self, script: &str, stdin: Option<&[u8]>) -> Result<Output, SshError> {
+            let mut c = Command::new("sh").arg("-c").arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let mut si = c.stdin.take().unwrap();
+            si.write_all(stdin.unwrap_or(b"")).unwrap();
+            drop(si);
+            Ok(c.wait_with_output().unwrap())
+        }
+    }
+
+    const HOSTILE: [&str; 7] = ["a b", "it's", "$(touch PWNED)", "`touch PWNED`", "-rf", "nl\nname", "semi;touch PWNED"];
+
+    #[test]
+    fn remote_script_shapes() {
+        assert_eq!(remove_script("/a b/it's"), "rm -rf -- '/a b/it'\\''s'");
+        assert_eq!(mkdir_script("/x"), "mkdir -- '/x'");
+        assert_eq!(read_script("/x"), r##"f='/x'; [ -f "$f" ] || { echo "not a file" >&2; exit 2; }; s=$(stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f") || exit 1; if [ -w "$f" ]; then w=1; else w=0; fi; printf '%s %s\n' "$s" "$w"; [ "${s##* }" -gt 5242880 ] || head -c 5242881 -- "$f""##);
+        assert_eq!(write_script("/x"), r##"f='/x'; if [ -L "$f" ]; then r=$(readlink -f -- "$f") && f=$r; fi; if [ -d "$f" ]; then echo "is a folder" >&2; exit 21; fi; d=${f%/*}; [ -n "$d" ] || d=/; t=$(mktemp "$d/.safyre-save-XXXXXX") || exit 1; if ! cat > "$t"; then rm -f -- "$t"; exit 1; fi; if [ -e "$f" ]; then chmod --reference="$f" "$t" 2>/dev/null || chmod "$(stat -c %a -- "$f")" "$t" || { rm -f -- "$t"; exit 1; }; chown --reference="$f" "$t" 2>/dev/null; else chmod "$(printf '%o' $((0666 & ~$(umask))))" "$t" || { rm -f -- "$t"; exit 1; }; fi; mv -f -- "$t" "$f" || { rm -f -- "$t"; exit 1; }; stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f""##);
+        assert_eq!(list_script("/x"), r##"cd -- '/x' || exit 1; for f in * .[!.]* ..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; if [ -d "$f" ]; then printf 'd\000'; else printf 'f\000'; fi; printf '%s\000' "$f"; done"##);
+        let since = Stamp { mtime_ns: 1_700_000_000_123_456_789, size: 0 };
+        assert_eq!(changed_script("/x", since), r##"[ -d '/x' ] || exit 1; date +%s.%N; find '/x' \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; true"##);
+    }
+
+    #[test]
+    fn hostile_names_through_every_script() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().to_string_lossy().into_owned();
+        let fs = RemoteFs::with_runner(LocalSh);
+        for n in HOSTILE {
+            let p = format!("{d}/{n}");
+            fs.write(&p, format!("body of {n}").as_bytes()).unwrap();
+            assert_eq!(fs.read(&p).unwrap().text, format!("body of {n}"));
+            let q = format!("{d}/moved {n}");
+            fs.rename(&p, &q).unwrap();
+            assert_eq!(fs.read(&q).unwrap().text, format!("body of {n}"));
+        }
+        let names: Vec<String> = fs.list(&d).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names.len(), HOSTILE.len());
+        for n in HOSTILE {
+            assert!(names.contains(&format!("moved {n}")), "{n:?}");
+        }
+        assert!(!t.path().join("PWNED").exists());
+        let dir = format!("{d}/sub dir $x");
+        fs.create_dir(&dir).unwrap();
+        fs.write(&format!("{dir}/f"), b"x").unwrap();
+        fs.remove(&dir).unwrap();
+        assert!(!std::path::Path::new(&dir).exists());
+        assert!(!t.path().join("PWNED").exists());
+        // no temp files left behind
+        assert!(fs.list(&d).unwrap().iter().all(|e| !e.name.starts_with(".safyre-save-")));
+    }
+
+    #[test]
+    fn remote_semantics_match_local() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().to_string_lossy().into_owned();
+        let fs = RemoteFs::with_runner(LocalSh);
+        let f = format!("{d}/secret");
+        std::fs::write(&f, "old").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let st = fs.write(&f, b"new").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(st.size, 3);
+        assert_eq!(fs.stamp(&f).unwrap(), Some(st));
+        assert_eq!(fs.stamp(&format!("{d}/nope")).unwrap(), None);
+        let l = fs.read(&f).unwrap();
+        assert_eq!((l.kind, l.text.as_str(), l.stamp, l.read_only), (Kind::Text, "new", st, false));
+        // new file: umask default
+        fs.write(&format!("{d}/fresh"), b"x").unwrap();
+        assert_eq!(std::fs::metadata(format!("{d}/fresh")).unwrap().permissions().mode() & 0o777 & 0o600, 0o600);
+        // symlink survives
+        std::os::unix::fs::symlink(&f, format!("{d}/link")).unwrap();
+        fs.write(&format!("{d}/link"), b"via link").unwrap();
+        assert!(std::fs::symlink_metadata(format!("{d}/link")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "via link");
+        // binary + huge + lossy
+        std::fs::write(format!("{d}/b"), b"\x7fELF\0\0").unwrap();
+        assert_eq!(fs.read(&format!("{d}/b")).unwrap().kind, Kind::Binary);
+        std::fs::write(format!("{d}/l"), b"caf\xe9").unwrap();
+        assert_eq!(fs.read(&format!("{d}/l")).unwrap().kind, Kind::Lossy);
+        std::fs::File::create(format!("{d}/big")).unwrap().set_len(2 * 1024 * 1024 * 1024).unwrap();
+        let h = fs.read(&format!("{d}/big")).unwrap();
+        assert_eq!((h.kind, h.text.as_str(), h.stamp.size), (Kind::Huge, "", 2 * 1024 * 1024 * 1024));
+        // read-only: a 0444 file (tests run as a normal user)
+        std::fs::write(format!("{d}/ro"), "r").unwrap();
+        std::fs::set_permissions(format!("{d}/ro"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(fs.read(&format!("{d}/ro")).unwrap().read_only);
+        // errors
+        assert!(fs.read(&format!("{d}/nope")).is_err());
+        assert!(fs.write(&d, b"x").is_err()); // a folder
+        assert!(fs.rename(&f, &format!("{d}/fresh")).is_err()); // exists
+        assert!(fs.remove("/").is_err() && fs.remove("").is_err() && fs.remove("rel").is_err());
+    }
+
+    #[test]
+    fn changed_since_skips_skiplist_remote() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir(r.join("src")).unwrap();
+        std::fs::create_dir(r.join("node_modules")).unwrap();
+        std::fs::write(r.join("src/a rs"), "a").unwrap();
+        std::fs::write(r.join("node_modules/b.js"), "b").unwrap();
+        let fs = RemoteFs::with_runner(LocalSh);
+        let root = r.to_string_lossy().into_owned();
+        let zero = Stamp { mtime_ns: 0, size: 0 };
+        let (c, newest) = fs.changed_since(&root, zero).unwrap();
+        assert_eq!(c, vec![format!("{root}/src/a rs")]);
+        let (c2, _) = fs.changed_since(&root, newest).unwrap();
+        assert!(c2.is_empty());
+    }
+
+    // ---- gated: SAFYRE_CODE_SSH_TEST=<host alias> ----
+
+    fn gated() -> Option<(Conn, String)> {
+        let host = std::env::var("SAFYRE_CODE_SSH_TEST").ok().filter(|h| !h.is_empty())?;
+        let conn = Conn::new(&host);
+        let out = conn.run("mktemp -d /tmp/safyre-code-test-XXXXXX", None).expect("ssh to the test host");
+        let dir = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        assert!(dir.starts_with("/tmp/safyre-code-test-"), "{dir:?}");
+        Some((conn, dir))
+    }
+
+    struct Cleanup(Conn, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.run(&remove_script(&self.1), None);
+        }
+    }
+
+    #[test]
+    fn remote_roundtrip() {
+        let Some((conn, d)) = gated() else { return };
+        let _c = Cleanup(conn.clone(), d.clone());
+        let fs = RemoteFs::new(conn.clone());
+        assert!(conn.is_up());
+        assert!(fs.list(&d).unwrap().is_empty());
+        let st = fs.write(&format!("{d}/a.txt"), b"hello").unwrap();
+        fs.create_dir(&format!("{d}/sub")).unwrap();
+        let l = fs.read(&format!("{d}/a.txt")).unwrap();
+        assert_eq!((l.kind, l.text.as_str(), l.stamp, l.read_only), (Kind::Text, "hello", st, false));
+        assert_eq!(fs.stamp(&format!("{d}/a.txt")).unwrap(), Some(st));
+        assert_eq!(fs.stamp(&format!("{d}/nope")).unwrap(), None);
+        let names: Vec<_> = fs.list(&d).unwrap().into_iter().map(|e| (e.name, e.is_dir)).collect();
+        assert_eq!(names, vec![("sub".to_string(), true), ("a.txt".to_string(), false)]);
+        fs.rename(&format!("{d}/a.txt"), &format!("{d}/sub/b.txt")).unwrap();
+        assert!(fs.rename(&format!("{d}/sub/b.txt"), &format!("{d}/sub")).is_err());
+        assert_eq!(fs.read(&format!("{d}/sub/b.txt")).unwrap().text, "hello");
+        // binary, lossy, huge (sparse), unreadable-file errors
+        conn.run(&format!("printf '\\177ELF\\000\\000' > {d}/bin; printf 'caf\\351' > {d}/lat; : > {d}/big; truncate -s 20M {d}/big"), None).unwrap();
+        assert_eq!(fs.read(&format!("{d}/bin")).unwrap().kind, Kind::Binary);
+        assert_eq!(fs.read(&format!("{d}/lat")).unwrap().kind, Kind::Lossy);
+        let h = fs.read(&format!("{d}/big")).unwrap();
+        assert_eq!((h.kind, h.stamp.size), (Kind::Huge, 20 * 1024 * 1024));
+        let e = fs.read(&format!("{d}/missing")).unwrap_err();
+        assert!(matches!(e.downcast_ref::<SshError>(), Some(SshError::Remote(_))), "{e:#}");
+        // read-only
+        conn.run(&format!("chmod 444 {d}/lat"), None).unwrap();
+        assert!(fs.read(&format!("{d}/lat")).unwrap().read_only);
+        fs.remove(&format!("{d}/sub")).unwrap();
+        assert!(fs.stamp(&format!("{d}/sub/b.txt")).unwrap().is_none());
+    }
+
+    #[test]
+    fn remote_write_hostile_name() {
+        let Some((conn, d)) = gated() else { return };
+        let _c = Cleanup(conn.clone(), d.clone());
+        let fs = RemoteFs::new(conn.clone());
+        for n in HOSTILE.iter().copied().chain(["tab\there", "dq\"x\"", "back\\slash"]) {
+            let p = format!("{d}/{n}");
+            fs.write(&p, format!("body {n}").as_bytes()).unwrap();
+            assert_eq!(fs.read(&p).unwrap().text, format!("body {n}"));
+            let q = format!("{d}/sub {n}");
+            fs.create_dir(&q).unwrap();
+            fs.rename(&p, &format!("{q}/{n}")).unwrap();
+            assert_eq!(fs.read(&format!("{q}/{n}")).unwrap().text, format!("body {n}"));
+        }
+        assert_eq!(fs.list(&d).unwrap().len(), HOSTILE.len() + 3);
+        let probe = conn.run(&format!("[ -e {} ] && echo yes || echo no", crate::ssh::quote::sh(&format!("{d}/PWNED"))), None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "no");
+        let pwn = conn.run("[ -e PWNED ] && echo yes || echo no", None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&pwn.stdout).trim(), "no");
+    }
+
+    #[test]
+    fn remote_write_keeps_mode() {
+        let Some((conn, d)) = gated() else { return };
+        let _c = Cleanup(conn.clone(), d.clone());
+        let fs = RemoteFs::new(conn.clone());
+        let f = format!("{d}/secret");
+        conn.run(&format!("echo old > {f}; chmod 640 {f}; ln -s {f} {d}/link"), None).unwrap();
+        fs.write(&f, b"new").unwrap();
+        fs.write(&format!("{d}/link"), b"via link").unwrap();
+        let o = conn.run(&format!("stat -c '%a %U:%G' {f}; [ -L {d}/link ] && echo link; cat {f}; echo; ls -A {d}"), None).unwrap();
+        let me = conn.run("id -un; id -gn", None).unwrap();
+        let me: Vec<_> = String::from_utf8_lossy(&me.stdout).lines().map(String::from).collect();
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert_eq!(text, format!("640 {}:{}\nlink\nvia link\nlink\nsecret\n", me[0], me[1]), "{text}");
+        // an unwritable file reads as read-only; saving it is a clean failure, file untouched
+        conn.run(&format!("chmod 444 {f}; chmod 555 {d}"), None).unwrap();
+        assert!(fs.read(&f).unwrap().read_only);
+        assert!(fs.write(&f, b"nope").is_err());
+        conn.run(&format!("chmod 755 {d}"), None).unwrap();
+        assert_eq!(fs.read(&f).unwrap().text, "via link");
+    }
+
+    #[test]
+    fn remote_changed_since() {
+        let Some((conn, d)) = gated() else { return };
+        let _c = Cleanup(conn.clone(), d.clone());
+        let fs = RemoteFs::new(conn.clone());
+        conn.run(&format!("mkdir -p {d}/src {d}/node_modules {d}/.git"), None).unwrap();
+        fs.write(&format!("{d}/src/a b.rs"), b"a").unwrap();
+        fs.write(&format!("{d}/node_modules/x.js"), b"x").unwrap();
+        fs.write(&format!("{d}/.git/HEAD"), b"x").unwrap();
+        let zero = Stamp { mtime_ns: 0, size: 0 };
+        let (c, now) = fs.changed_since(&d, zero).unwrap();
+        assert_eq!(c, vec![format!("{d}/src/a b.rs")]);
+        let (c2, now2) = fs.changed_since(&d, now).unwrap();
+        assert!(c2.is_empty(), "{c2:?}");
+        assert!(now2 >= now);
+        conn.run("sleep 0.05", None).unwrap();
+        fs.write(&format!("{d}/src/c.rs"), b"c").unwrap();
+        let (c3, _) = fs.changed_since(&d, now2).unwrap();
+        assert_eq!(c3, vec![format!("{d}/src/c.rs")]);
+    }
+}

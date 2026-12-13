@@ -1,5 +1,6 @@
 pub mod classify;
 pub mod local;
+pub mod remote;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ pub struct Loaded {
     pub text: String,
     pub kind: Kind,
     pub stamp: Stamp,
+    /// The file can't be written by us; show it read-only instead of failing on save.
+    pub read_only: bool,
 }
 
 /// File access for a project; paths are absolute strings.
@@ -46,4 +49,14 @@ pub trait ProjectFs {
     fn remove(&self, path: &str) -> Result<()>;
     fn changed_since(&self, root: &str, since: Stamp) -> Result<(Vec<String>, Stamp)>;
     fn stamp(&self, path: &str) -> Result<Option<Stamp>>;
+}
+
+/// Folders first, then names case-insensitively (same order everywhere).
+pub fn sort_entries(v: &mut [Entry]) {
+    v.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
