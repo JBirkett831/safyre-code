@@ -5,8 +5,13 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// `<data dir>/recovery`
-pub fn default_root() -> PathBuf {
-    crate::projects::data_dir().join("recovery")
+pub fn default_root() -> Option<PathBuf> {
+    Some(crate::projects::data_dir()?.join("recovery"))
+}
+
+/// A host is an ssh config alias: one plain folder name.
+fn host_ok(h: &str) -> bool {
+    !(h.is_empty() || h == "." || h == ".." || h.contains(['/', '\0']))
 }
 
 /// Private copy of unsaved text: nothing typed is ever lost.
@@ -21,7 +26,7 @@ impl Recovery {
     /// `<root>/<host or "local">/<path without leading '/'>`; refuses anything that could escape root.
     fn file(&self, loc: &Location, path: &str) -> Result<PathBuf> {
         let host = loc.host().unwrap_or("local");
-        if host.is_empty() || host == "." || host == ".." || host.contains(['/', '\0']) {
+        if !host_ok(host) {
             bail!("bad host name");
         }
         let Some(rel) = path.strip_prefix('/') else { bail!("path must be absolute") };
@@ -64,7 +69,7 @@ impl Recovery {
     /// (absolute path, text) for every saved copy of this host.
     pub fn list(&self, loc: &Location) -> Vec<(String, String)> {
         let host = loc.host().unwrap_or("local");
-        if host.is_empty() || host == "." || host == ".." || host.contains('/') {
+        if !host_ok(host) {
             return Vec::new();
         }
         let base = self.root.join(host);

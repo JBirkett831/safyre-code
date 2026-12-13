@@ -29,61 +29,76 @@ pub struct Project {
 
 pub struct Store {
     path: PathBuf,
+    /// Oldest touch first; the last entry was touched most recently.
     projects: Vec<Project>,
+    /// The file existed but could neither be read nor set aside: `save` refuses
+    /// so the owner's real list is never overwritten by an empty one.
+    locked: bool,
 }
 
-/// `$XDG_DATA_HOME/safyre-code` else `~/.local/share/safyre-code`.
-pub fn data_dir() -> PathBuf {
-    let base = match std::env::var_os("XDG_DATA_HOME") {
-        Some(x) if !x.is_empty() => PathBuf::from(x),
-        _ => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"),
+/// `$XDG_DATA_HOME/safyre-code` (only if absolute, per the XDG spec) else
+/// `~/.local/share/safyre-code`; None when neither can be determined.
+pub fn data_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
+        Some(x) if x.is_absolute() => x,
+        _ => {
+            let home = PathBuf::from(std::env::var_os("HOME")?);
+            if !home.is_absolute() {
+                return None;
+            }
+            home.join(".local/share")
+        }
     };
-    base.join("safyre-code")
+    Some(base.join("safyre-code"))
 }
 
 /// `<data dir>/projects.json`
-pub fn default_path() -> PathBuf {
-    data_dir().join("projects.json")
+pub fn default_path() -> Option<PathBuf> {
+    Some(data_dir()?.join("projects.json"))
 }
 
 impl Store {
-    /// Missing file: empty store. Unreadable JSON: empty store, old file kept as `.bad`.
+    /// Missing file: empty store. Corrupt (bad JSON or not UTF-8) or unreadable: empty
+    /// store with the old file kept as `.bad`; if even that fails the store is locked.
     pub fn load(path: &Path) -> Store {
-        let projects = match std::fs::read_to_string(path) {
-            Err(_) => Vec::new(),
-            Ok(t) => serde_json::from_str(&t).unwrap_or_else(|_| {
+        let parsed = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => None,
+            Ok(b) => serde_json::from_slice(&b).ok(),
+        };
+        let (projects, locked) = match parsed {
+            Some(p) => (p, false),
+            None => {
                 let mut bad = path.as_os_str().to_owned();
                 bad.push(".bad");
-                let _ = std::fs::rename(path, bad);
-                Vec::new()
-            }),
+                (Vec::new(), std::fs::rename(path, bad).is_err())
+            }
         };
-        Store { path: path.to_path_buf(), projects }
+        Store { path: path.to_path_buf(), projects, locked }
     }
     pub fn touch(&mut self, loc: &Location) -> &mut Project {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let i = match self.projects.iter().position(|p| p.location == *loc) {
-            Some(i) => i,
-            None => {
-                self.projects.push(Project {
-                    location: loc.clone(),
-                    last_opened: now,
-                    run_command: None,
-                    open_tabs: Vec::new(),
-                    panes: Panes::default(),
-                });
-                self.projects.len() - 1
-            }
+        let p = match self.projects.iter().position(|p| p.location == *loc) {
+            Some(i) => self.projects.remove(i),
+            None => Project {
+                location: loc.clone(),
+                last_opened: now,
+                run_command: None,
+                open_tabs: Vec::new(),
+                panes: Panes::default(),
+            },
         };
-        let p = &mut self.projects[i];
+        // moved to the end so ties within a second still put the latest touch first
+        self.projects.push(p);
+        let p = self.projects.last_mut().expect("just pushed");
         p.last_opened = now;
         p
     }
     pub fn recent(&self) -> Vec<&Project> {
-        let mut v: Vec<&Project> = self.projects.iter().collect();
+        let mut v: Vec<&Project> = self.projects.iter().rev().collect();
         v.sort_by_key(|p| std::cmp::Reverse(p.last_opened));
         v
     }
@@ -91,11 +106,19 @@ impl Store {
         self.projects.retain(|p| p.location != *loc);
     }
     pub fn save(&self) -> Result<()> {
+        if self.locked {
+            anyhow::bail!("the saved project list could not be read or set aside; not overwriting it");
+        }
         let dir = self.path.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let mut tmp = self.path.as_os_str().to_owned();
         tmp.push(".tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&self.projects)?)?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec_pretty(&self.projects)?)?;
+            f.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -117,12 +140,10 @@ mod tests {
     fn recent_newest_first() {
         let d = tempfile::tempdir().unwrap();
         let mut s = Store::load(&d.path().join("projects.json"));
-        s.touch(&loc("/a")).last_opened = 10;
-        s.touch(&loc("/b")).last_opened = u64::MAX - 1; // touch below overrides; set after
-        s.projects[0].last_opened = 10;
-        s.projects[1].last_opened = 30;
-        s.touch(&loc("/c"));
-        s.projects[2].last_opened = 20;
+        for (p, t) in [("/a", 10), ("/b", 30), ("/c", 20)] {
+            s.touch(&loc(p));
+            s.projects.last_mut().unwrap().last_opened = t;
+        }
         let names: Vec<_> = s.recent().iter().map(|p| p.location.display_name()).collect();
         assert_eq!(names, ["b", "c", "a"]);
         s.save().unwrap();
@@ -171,6 +192,41 @@ mod tests {
         let s = Store::load(&d2.path().join("projects.json"));
         assert!(s.recent().is_empty());
         assert!(!d2.path().join("projects.json.bad").exists());
+    }
+
+    #[test]
+    fn same_second_ties_put_latest_touch_first() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::load(&d.path().join("projects.json"));
+        for p in ["/a", "/b", "/c"] {
+            s.touch(&loc(p));
+        }
+        for p in &mut s.projects {
+            p.last_opened = 5;
+        }
+        s.touch(&loc("/a"));
+        s.projects.last_mut().unwrap().last_opened = 5;
+        let names: Vec<_> = s.recent().iter().map(|p| p.location.display_name()).collect();
+        assert_eq!(names, ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn non_utf8_store_is_set_aside_and_unreadable_locks() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("projects.json");
+        std::fs::write(&f, [0xff, 0xfe, 0x00]).unwrap();
+        let s = Store::load(&f);
+        assert!(s.recent().is_empty());
+        assert_eq!(std::fs::read(d.path().join("projects.json.bad")).unwrap(), [0xff, 0xfe, 0x00]);
+        assert!(s.save().is_ok());
+        // a directory in place of the file can't be read or renamed over its .bad twin
+        let d2 = tempfile::tempdir().unwrap();
+        let f2 = d2.path().join("projects.json");
+        std::fs::create_dir_all(f2.join("x")).unwrap();
+        std::fs::create_dir_all(d2.path().join("projects.json.bad/y")).unwrap();
+        let s2 = Store::load(&f2);
+        assert!(s2.save().is_err());
+        assert!(f2.join("x").exists());
     }
 
     #[test]
