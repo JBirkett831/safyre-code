@@ -1,8 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=Safyre Code
-Comment=Code editor
+Comment=Write code, here or on a server
 Exec=safyre-code
 Icon=safyre-code
-Categories=Development;TextEditor;
+Categories=Development;IDE;TextEditor;
+Keywords=code;editor;ssh;server;website;
 StartupWMClass=org.safyre.Code
