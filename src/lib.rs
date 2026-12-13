@@ -1,5 +1,6 @@
 pub mod app;
 pub mod conflict;
+pub mod dialog;
 pub mod editor;
 pub mod fs;
 pub mod keys;
@@ -8,3 +9,5 @@ pub mod projects;
 pub mod recovery;
 pub mod ssh;
 pub mod style;
+pub mod tree;
+pub mod window;

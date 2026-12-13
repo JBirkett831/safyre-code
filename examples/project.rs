@@ -1,0 +1,222 @@
+//! Manual check for the project drop: `cargo run --example project -- <folder>`
+//! (or `host:/path` for a server project)
+//! Opens a local folder as a project with a throwaway project list and
+//! recovery store (`PROJECT_CHECK_DATA=<dir>`, default a temp folder), so
+//! closing and reopening shows what is remembered. A one-second check stands
+//! in for the file watcher (tree and open tabs follow outside changes).
+//!
+//! For checks without a keyboard or screen, `PROJECT_CHECK_CMDS=<dir>` reads
+//! `<dir>/cmd` (one command per line, then the file is removed):
+//!   shoot <name>          save every window and open popover as <dir>/<name>-<n>.png
+//!   key <mods+key>        a key press, e.g. `key super+b`
+//!   menu [path]           right-click menu for a path (none: the project folder)
+//!   click <label>         press a visible button (or tick a check box) with that label
+//!   type <text>           type into the open name box and press Enter
+//!   expand <row text>     open a folder row, e.g. `expand src/`
+//!   edit <text>           type into the editor at the cursor
+//!   open <path> | size <files|terminal|claude> <px> | close
+
+use gtk::glib;
+use gtk::prelude::*;
+use safyre_code::fs::{ProjectFs, local::LocalFs, remote::RemoteFs};
+use safyre_code::ssh::Conn;
+use safyre_code::keys::Mods;
+use safyre_code::location::Location;
+use safyre_code::projects::Store;
+use safyre_code::recovery::Recovery;
+use safyre_code::window::{Pane, ProjectWindow, Shared};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+fn main() -> glib::ExitCode {
+    let arg = std::env::args().nth(1).expect("usage: project <folder | host:/path>");
+    let loc = match arg.split_once(':') {
+        Some((host, path)) if !arg.starts_with('/') => Location::Remote { host: host.into(), path: path.into() },
+        _ => Location::Local(std::fs::canonicalize(&arg).expect("folder exists")),
+    };
+    let data = std::env::var_os("PROJECT_CHECK_DATA").map(PathBuf::from);
+    let data = data.unwrap_or_else(|| std::env::temp_dir().join("safyre-code-project-check"));
+    let app = gtk::Application::builder()
+        .application_id("org.safyre.Code.ProjectExample")
+        .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.connect_startup(|_| {
+        // PROJECT_CHECK_DARK=1: look at the dark colours without changing the system
+        if std::env::var_os("PROJECT_CHECK_DARK").is_some()
+            && let Some(s) = gtk::Settings::default()
+        {
+            s.set_gtk_application_prefer_dark_theme(true);
+            if let Some(spec) = s.find_property("gtk-interface-color-scheme")
+                && let Some(v) = glib::EnumClass::with_type(spec.value_type()).and_then(|c| c.to_value_by_nick("dark"))
+            {
+                s.set_property_from_value("gtk-interface-color-scheme", &v);
+            }
+        }
+        safyre_code::style::install(&gtk::gdk::Display::default().expect("display"))
+    });
+    app.connect_activate(move |app| {
+        let store = Rc::new(RefCell::new(Store::load(&data.join("projects.json"))));
+        let shared = Shared { store: store.clone(), rec: Rc::new(Recovery::new(data.join("recovery"))) };
+        let project = store.borrow_mut().touch(&loc).clone();
+        let fs: Rc<dyn ProjectFs> = match &loc {
+            Location::Local(_) => Rc::new(LocalFs),
+            Location::Remote { host, .. } => Rc::new(RemoteFs::new(Conn::new(host))),
+        };
+        let w = ProjectWindow::open(app, &project, fs.clone(), shared);
+        w.tabs().connect_saved(|p| eprintln!("saved {p}"));
+        let w2 = w.clone();
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            w2.tree().refresh();
+            for p in w2.tabs().paths() {
+                if let Ok(d) = fs.stamp(&p) {
+                    w2.tabs().external(&p, d);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        commands(app, &w);
+        w.present();
+    });
+    app.run_with_args(&["project"])
+}
+
+fn commands(app: &gtk::Application, w: &ProjectWindow) {
+    let Ok(dir) = std::env::var("PROJECT_CHECK_CMDS") else { return };
+    let (app, w) = (app.clone(), w.clone());
+    let file = std::path::Path::new(&dir).join("cmd");
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let Ok(text) = std::fs::read_to_string(&file) else { return glib::ControlFlow::Continue };
+        let _ = std::fs::remove_file(&file);
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            eprintln!("cmd {line}");
+            let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
+            match cmd {
+                "shoot" => shoot(&app, &dir, arg),
+                "key" => {
+                    let mut mods = Mods::default();
+                    let mut key = "";
+                    for part in arg.split('+') {
+                        match part {
+                            "super" => mods.sup = true,
+                            "ctrl" => mods.ctrl = true,
+                            "shift" => mods.shift = true,
+                            k => key = k,
+                        }
+                    }
+                    eprintln!("handled {}", w.key(key, mods));
+                }
+                "menu" => w.tree().show_menu((!arg.is_empty()).then_some(arg)),
+                "click" => click(&app, arg),
+                "type" => type_name(&app, arg),
+                "expand" => expand(&app, arg),
+                "edit" => {
+                    if let Some(v) = w.tabs().active_view() {
+                        v.buffer().insert_interactive_at_cursor(&arg.replace("\\n", "\n"), v.is_editable());
+                    }
+                }
+                "open" => eprintln!("open {:?}", w.tabs().open(arg).err()),
+                "size" => {
+                    let (p, px) = arg.split_once(' ').expect("size <pane> <px>");
+                    let pane = match p {
+                        "files" => Pane::Files,
+                        "terminal" => Pane::Terminal,
+                        _ => Pane::Claude,
+                    };
+                    w.set_pane_size(pane, px.parse().expect("px"));
+                }
+                "close" => w.close(),
+                _ => eprintln!("unknown command"),
+            }
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// Every widget under the app's windows (popovers included).
+fn all_widgets(app: &gtk::Application) -> Vec<gtk::Widget> {
+    fn walk(w: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+        out.push(w.clone());
+        let mut c = w.first_child();
+        while let Some(ch) = c {
+            walk(&ch, out);
+            c = ch.next_sibling();
+        }
+    }
+    let mut out = Vec::new();
+    // this process only has the check's own windows
+    let _ = app;
+    for win in gtk::Window::list_toplevels() {
+        if win.is::<gtk::Window>() && win.is_visible() {
+            walk(&win, &mut out);
+        }
+    }
+    out
+}
+
+fn click(app: &gtk::Application, label: &str) {
+    for w in all_widgets(app) {
+        if !w.is_drawable() {
+            continue;
+        }
+        if let Some(b) = w.downcast_ref::<gtk::CheckButton>()
+            && b.label().as_deref() == Some(label)
+        {
+            b.set_active(!b.is_active());
+            return;
+        }
+        if let Some(b) = w.downcast_ref::<gtk::Button>()
+            && b.label().as_deref() == Some(label)
+        {
+            b.emit_clicked();
+            return;
+        }
+    }
+    eprintln!("no button {label:?}");
+}
+
+fn expand(app: &gtk::Application, text: &str) {
+    for w in all_widgets(app) {
+        if let Some(ex) = w.downcast_ref::<gtk::TreeExpander>()
+            && ex.child().and_downcast::<gtk::Label>().is_some_and(|l| l.text() == text)
+            && let Some(row) = ex.list_row()
+        {
+            row.set_expanded(!row.is_expanded());
+            return;
+        }
+    }
+    eprintln!("no row {text:?}");
+}
+
+fn type_name(app: &gtk::Application, text: &str) {
+    for w in all_widgets(app) {
+        if let Some(e) = w.downcast_ref::<gtk::Entry>()
+            && e.is_drawable()
+        {
+            e.set_text(text);
+            e.emit_activate();
+            return;
+        }
+    }
+    eprintln!("no name box open");
+}
+
+fn shoot(app: &gtk::Application, dir: &str, name: &str) {
+    let targets = all_widgets(app).into_iter().filter(|w| w.is::<gtk::Window>() || (w.is::<gtk::Popover>() && w.is_visible()));
+    for (n, w) in targets.enumerate() {
+        eprintln!("shooting {} {}x{}", w.type_().name(), w.width(), w.height());
+        let paintable = gtk::WidgetPaintable::new(Some(&w));
+        let (width, height) = (w.width() as f64, w.height() as f64);
+        let snap = gtk::Snapshot::new();
+        paintable.snapshot(&snap, width, height);
+        let renderer = w.native().and_then(|n| n.renderer());
+        if let (Some(node), Some(r)) = (snap.to_node(), renderer) {
+            let path = format!("{dir}/{name}-{n}.png");
+            match r.render_texture(&node, None).save_to_png(&path) {
+                Ok(()) => eprintln!("shot {path}"),
+                Err(e) => eprintln!("shot failed: {e}"),
+            }
+        }
+    }
+}

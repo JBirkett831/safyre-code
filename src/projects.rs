@@ -102,6 +102,10 @@ impl Store {
         v.sort_by_key(|p| std::cmp::Reverse(p.last_opened));
         v
     }
+    /// The project at `loc`, without marking it opened (pane sizes, open tabs).
+    pub fn get_mut(&mut self, loc: &Location) -> Option<&mut Project> {
+        self.projects.iter_mut().find(|p| p.location == *loc)
+    }
     pub fn remove(&mut self, loc: &Location) {
         self.projects.retain(|p| p.location != *loc);
     }
@@ -171,6 +175,10 @@ mod tests {
         assert_eq!(p.panes.claude, 500);
         assert!(p.last_opened > 1);
         assert_eq!(s.recent().len(), 1);
+        let before = s.recent()[0].last_opened;
+        s.get_mut(&loc("/a")).unwrap().panes.files = 300;
+        assert_eq!((s.recent()[0].panes.files, s.recent()[0].last_opened), (300, before));
+        assert!(s.get_mut(&loc("/none")).is_none());
         // remote and local with the same path are different projects
         s.touch(&Location::Remote { host: "h".into(), path: "/a".into() });
         assert_eq!(s.recent().len(), 2);

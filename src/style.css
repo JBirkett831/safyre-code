@@ -18,3 +18,38 @@ window.safyre-code.dark .tab-note { background: rgba(240, 180, 60, 0.22); }
 window.safyre-code .tab-note button { border-radius: 999px; padding: 2px 12px; }
 window.safyre-code .find-bar { padding: 6px 8px; }
 window.safyre-code .find-bar entry, window.safyre-code .find-bar button { border-radius: 999px; }
+/* Project drop: header line, soft rounded panes, bead buttons. */
+window.safyre-code .project-header { padding: 8px 14px 4px 18px; }
+window.safyre-code .project-dot { color: #e0a63a; }
+window.safyre-code .project-name { font-weight: 600; }
+window.safyre-code .dim, window.safyre-code .placeholder { opacity: 0.55; }
+window.safyre-code button.bead { border-radius: 999px; padding: 3px 14px; min-height: 0; }
+window.safyre-code .pane {
+  border-radius: 14px; margin: 4px; padding: 4px;
+  background: rgba(0, 0, 0, 0.035);
+}
+window.safyre-code.dark .pane { background: rgba(255, 255, 255, 0.05); }
+window.safyre-code .editor-pane { background: rgba(255, 255, 255, 0.7); }
+window.safyre-code.dark .editor-pane { background: rgba(0, 0, 0, 0.18); }
+window.safyre-code paned > separator { background: transparent; min-width: 4px; min-height: 4px; }
+window.safyre-code listview.file-tree, window.safyre-code .files scrolledwindow { background: transparent; }
+window.safyre-code listview.file-tree > row { border-radius: 8px; padding: 2px 4px; }
+window.safyre-code .show-hidden { margin: 2px 6px 4px 6px; font-size: 12px; }
+window.safyre-code .tree-status { color: #c0392b; font-size: 12px; margin: 0 6px; }
+window.safyre-code .name-ask { padding: 4px; min-width: 220px; }
+window.safyre-code popover button.flat { border-radius: 8px; }
+window.safyre-code .ask { padding: 22px 24px 18px 24px; min-width: 360px; }
+window.safyre-code .ask-title { font-weight: 600; font-size: 15px; }
+window.safyre-code popover button.flat { border: none; box-shadow: none; background: transparent; padding: 4px 12px; }
+window.safyre-code popover button.flat:hover { background: rgba(0, 0, 0, 0.06); }
+window.safyre-code.dark popover button.flat:hover { background: rgba(255, 255, 255, 0.08); }
+window.safyre-code .name-ask .tree-status { min-height: 32px; margin: 0; }
+/* Dark without trusting the GTK theme to follow (a light-only theme may be set). */
+window.safyre-code.dark .files label, window.safyre-code.dark notebook.editor-tabs tab label { color: #eee; }
+window.safyre-code.dark notebook.editor-tabs > header tab { background: transparent; }
+window.safyre-code.dark notebook.editor-tabs > header tab:checked { background: rgba(255, 255, 255, 0.08); }
+window.safyre-code.dark popover > contents { background: #2a2a2c; color: #eee; }
+window.safyre-code.dark popover label { color: #eee; }
+window.safyre-code.dark popover entry { background: rgba(255, 255, 255, 0.08); color: #eee; }
+window.safyre-code.dark .files expander { color: #ccc; }
+window.safyre-code.dark notebook.editor-tabs > header tab { border-color: transparent; box-shadow: none; }

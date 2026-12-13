@@ -28,6 +28,15 @@ const GLOW_ALPHA: f32 = 0.45;
 
 type SavedFn = Rc<dyn Fn(&str)>;
 
+/// What closing all tabs would leave behind (see [`EditorTabs::prepare_close`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CloseState {
+    /// Not saved and no backup copy: closing loses this text.
+    pub at_risk: Vec<String>,
+    /// Not saved, but a copy is in the recovery store (comes back next time).
+    pub kept: Vec<String>,
+}
+
 /// Editor tabs for one project. Cheap to clone (shared handle).
 #[derive(Clone)]
 pub struct EditorTabs {
@@ -186,6 +195,29 @@ impl EditorTabs {
     /// conflict, or edited after its file was deleted).
     pub fn has_unsaved(&self) -> bool {
         self.tabs().iter().any(|t| t.model.borrow().is_dirty())
+    }
+
+    /// Whether this tab holds edits not yet on disk.
+    pub fn is_unsaved(&self, path: &str) -> bool {
+        self.tab(path).is_some_and(|t| t.model.borrow().is_dirty())
+    }
+
+    /// Before the window closes: one last forced save of every tab, then what
+    /// would be left behind. Tabs stay open (the window decides).
+    pub fn prepare_close(&self) -> CloseState {
+        let mut st = CloseState::default();
+        for t in self.tabs() {
+            self.flush_tab(&t, true);
+            let m = t.model.borrow();
+            if !m.safe_to_drop() {
+                st.at_risk.push(m.path.clone());
+            } else if m.is_dirty() {
+                st.kept.push(m.path.clone());
+            }
+            drop(m);
+            t.refresh();
+        }
+        st
     }
 
     /// Called after a real save lands, with the path (preview reload, language servers).

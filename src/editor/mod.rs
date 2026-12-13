@@ -66,6 +66,9 @@ pub struct TabModel {
     pub problem: Option<SaveProblem>,
     /// The last recovery copy failed: unsaved text exists only in this tab.
     pub backup_failed: bool,
+    /// In Conflict because of recovered text, not an outside change: a check
+    /// finding the disk unchanged must not end it (the owner still picks).
+    pub restored: bool,
 }
 
 impl TabModel {
@@ -81,6 +84,7 @@ impl TabModel {
             retry_at: None,
             problem: None,
             backup_failed: false,
+            restored: false,
         };
         t.state = t.resting_state();
         t
@@ -220,6 +224,7 @@ impl TabModel {
                 self.retry_at = None;
                 self.problem = None;
                 self.backup_failed = false;
+                self.restored = false;
                 self.state = self.resting_state();
                 Ok(())
             }
@@ -268,7 +273,7 @@ impl TabModel {
         match a {
             Action::Nothing => {
                 // the outside change went away again (restored file, reverted edit)
-                if matches!(self.state, TabState::Conflict | TabState::Deleted) {
+                if matches!(self.state, TabState::Conflict | TabState::Deleted) && !self.restored {
                     self.state = self.resting_state();
                 }
             }
@@ -312,6 +317,7 @@ impl TabModel {
         self.text = text;
         self.edited(now);
         self.state = TabState::Conflict;
+        self.restored = true;
     }
 }
 
@@ -609,13 +615,22 @@ mod tests {
         tab.restore("mine\n".into(), now, &x.rec, &x.loc);
         assert_eq!((tab.state, tab.text.as_str()), (TabState::Conflict, "mine\n"));
         assert!(tab.is_dirty());
+        // the watcher finding the file unchanged doesn't pick for the owner
+        let disk_now = LocalFs.stamp(&x.f).unwrap();
+        assert_eq!(tab.external(disk_now, &LocalFs), crate::conflict::Action::Nothing);
+        assert_eq!(tab.state, TabState::Conflict);
+        assert!(!tab.due(now + std::time::Duration::from_secs(5)));
+        // Keep mine writes it and ends the choice
+        tab.keep_mine(&LocalFs, &x.rec, &x.loc).unwrap();
+        assert_eq!((tab.state, tab.restored), (TabState::Normal, false));
+        assert_eq!(disk(&x.f), b"mine\n");
         // read-only files keep their copy in the store and stay read-only
         let mut l = LocalFs.read(&x.f).unwrap();
         l.read_only = true;
         let mut ro = TabModel::from_loaded(&x.f, l);
         x.rec.put(&x.loc, &x.f, "kept\n").unwrap();
         ro.restore("kept\n".into(), now, &x.rec, &x.loc);
-        assert_eq!((ro.state, ro.text.as_str()), (TabState::ReadOnly, "disk\n"));
+        assert_eq!((ro.state, ro.text.as_str()), (TabState::ReadOnly, "mine\n"));
         assert_eq!(x.rec.list(&x.loc).len(), 1);
     }
 
