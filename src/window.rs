@@ -456,9 +456,15 @@ impl ProjectWindow {
             }
         });
         let me = Rc::downgrade(&self.inner);
-        i.window.connect_close_request(move |_| match me.upgrade() {
-            Some(inner) => ProjectWindow { inner }.close_request(),
-            None => glib::Propagation::Proceed,
+        i.window.connect_close_request(move |_| {
+            let Some(inner) = me.upgrade() else { return glib::Propagation::Proceed };
+            let r = ProjectWindow { inner: inner.clone() }.close_request();
+            if matches!(r, glib::Propagation::Proceed) {
+                // The registry holds the window, so `destroy` alone never comes:
+                // leave it now, or opening the project again finds a dead window.
+                OPEN.with(|o| o.borrow_mut().retain(|w| !Rc::ptr_eq(&w.inner, &inner)));
+            }
+            r
         });
         let me = Rc::downgrade(&self.inner);
         i.window.connect_destroy(move |_| {

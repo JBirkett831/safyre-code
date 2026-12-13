@@ -1,9 +1,14 @@
-//! Application shell and the start window. Window setup adapted from SafNet's
-//! `src/window.rs` (undecorated window, meniscus draws the drop).
+//! Application shell: one instance, the shared project list and recovery
+//! store, and the start drop.
 
+use crate::projects::{self, Store};
+use crate::recovery::{self, Recovery};
+use crate::window::Shared;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 pub const APP_ID: &str = "org.safyre.Code";
 
@@ -18,32 +23,20 @@ pub fn run() -> glib::ExitCode {
         }
     });
     // Single instance: a second launch sends `activate` to the first process,
-    // which presents the existing start window instead of opening another.
-    app.connect_activate(|app| {
-        if let Some(win) = app.windows().into_iter().next() {
-            win.present();
-        } else {
-            start_window(app).present();
-        }
+    // which brings the start drop forward (or opens it again).
+    let shared: RefCell<Option<Shared>> = RefCell::new(None);
+    app.connect_activate(move |app| {
+        let s = shared.borrow_mut().get_or_insert_with(load_shared).clone();
+        crate::start::show(app, &s);
     });
     app.run()
 }
 
-/// The start drop. Empty for now; the project list arrives later.
-fn start_window(app: &gtk::Application) -> gtk::ApplicationWindow {
-    let title = gtk::Label::new(Some("Safyre Code"));
-    title.add_css_class("start-title");
-    title.set_halign(gtk::Align::Center);
-    title.set_valign(gtk::Align::Center);
-    let win = gtk::ApplicationWindow::builder()
-        .application(app)
-        .title("Safyre Code")
-        .default_width(900)
-        .default_height(640)
-        // meniscus draws the drop: no title strip.
-        .decorated(false)
-        .child(&title)
-        .build();
-    crate::style::adopt(&win);
-    win
+/// The project list and recovery store every drop shares. Without a home
+/// folder they live in a temp folder for this run.
+fn load_shared() -> Shared {
+    let spare = std::env::temp_dir().join("safyre-code");
+    let list = projects::default_path().unwrap_or_else(|| spare.join("projects.json"));
+    let rec = recovery::default_root().unwrap_or_else(|| spare.join("recovery"));
+    Shared { store: Rc::new(RefCell::new(Store::load(&list))), rec: Rc::new(Recovery::new(rec)) }
 }

@@ -6,7 +6,6 @@ window.safyre-code {
   color: #333;
 }
 window.safyre-code.dark { background: #1e1e20; color: #eee; }
-window.safyre-code .start-title { font-size: 28px; font-weight: 600; }
 /* Editor tabs: code in the system monospace font; notes as soft beads. */
 window.safyre-code textview.safyre-editor { font-family: monospace; }
 window.safyre-code notebook.editor-tabs > header { background: transparent; border: none; }
@@ -59,3 +58,50 @@ window.safyre-code.dark button.bead.destructive-action { background: rgba(224, 8
 window.safyre-code.dark checkbutton check { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.3); color: #eee; }
 window.safyre-code.dark checkbutton check:checked { background: #e0a63a; border-color: #e0a63a; color: #1e1e20; }
 window.safyre-code.dark checkbutton label { color: #eee; }
+/* Start drop: glass beads as SafNet's new tab page (data/newtab.css). */
+window.safyre-code .start { padding: 6px 22px 16px 22px; }
+window.safyre-code .start-head { padding: 12px 0 6px 0; }
+window.safyre-code .start-title { font-size: 20px; font-weight: 600; }
+window.safyre-code .start-search, window.safyre-code .add-form entry { border-radius: 999px; padding: 2px 12px; min-height: 30px; }
+window.safyre-code .start-beads { padding: 10px 0; }
+window.safyre-code button.project-bead {
+  background: transparent; border: none; box-shadow: none;
+  border-radius: 14px; padding: 8px 4px; min-width: 96px;
+}
+window.safyre-code button.project-bead:hover, window.safyre-code button.project-bead:focus-visible { background: rgba(0, 0, 0, 0.04); }
+window.safyre-code.dark button.project-bead:hover, window.safyre-code.dark button.project-bead:focus-visible { background: rgba(255, 255, 255, 0.07); }
+window.safyre-code .orb {
+  min-width: 52px; min-height: 52px; border-radius: 999px;
+  font-size: 19px; color: #666;
+  background: radial-gradient(circle at 35% 30%, #ffffff 0%, #f1f1ef 45%, #d9d9d6 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 1px 4px rgba(0, 0, 0, 0.14);
+}
+window.safyre-code .server .orb { background: radial-gradient(circle at 35% 30%, #ffffff 0%, #f4ecdc 45%, #e3cfa6 100%); }
+window.safyre-code.dark .orb {
+  color: #ddd;
+  background: radial-gradient(circle at 35% 30%, #5a5a5e 0%, #3a3a3d 50%, #2a2a2c 100%);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+window.safyre-code.dark .server .orb { background: radial-gradient(circle at 35% 30%, #6a5f4a 0%, #4a4234 50%, #2e2a24 100%); }
+window.safyre-code .bead-name { font-size: 12px; }
+window.safyre-code .bead-sub { font-size: 11px; }
+window.safyre-code .missing .orb, window.safyre-code .missing .bead-name { opacity: 0.45; }
+window.safyre-code.dark .project-bead label { color: #eee; }
+window.safyre-code .start-actions { padding-top: 6px; }
+window.safyre-code button.start-action { padding: 6px 18px; }
+window.safyre-code .start-status { margin: 8px 0 0 0; opacity: 0.75; font-size: 12px; }
+window.safyre-code .start-status.bad, window.safyre-code .form-error { color: #c0392b; opacity: 1; }
+window.safyre-code.dark .start-status.bad, window.safyre-code.dark .form-error { color: #ff8a80; }
+window.safyre-code .ssh-block, window.safyre-code .picker-path { font-family: monospace; }
+window.safyre-code .ssh-block { padding: 10px 14px; border-radius: 12px; background: rgba(0, 0, 0, 0.04); }
+window.safyre-code.dark .ssh-block { background: rgba(255, 255, 255, 0.06); }
+window.safyre-code .picker-list { background: transparent; }
+window.safyre-code .picker-list > row { border-radius: 8px; padding: 6px 10px; background: transparent; }
+window.safyre-code .picker-list > row:hover { background: rgba(0, 0, 0, 0.05); }
+window.safyre-code.dark .picker-list > row:hover { background: rgba(255, 255, 255, 0.07); }
+window.safyre-code.dark .picker-list label, window.safyre-code.dark .server-page label { color: #eee; }
+window.safyre-code.dark .start-search, window.safyre-code.dark .add-form entry { background: rgba(255, 255, 255, 0.08); color: #eee; }
+window.safyre-code.dark .start-search image { color: #bbb; }
+window.safyre-code .login { padding: 18px 20px 16px 20px; }
+window.safyre-code .login .form-error { min-height: 36px; }
+window.safyre-code vte-terminal.login-term { padding: 8px; border-radius: 12px; }

@@ -32,6 +32,16 @@ impl<R: Runner> RemoteFs<R> {
         RemoteFs { run }
     }
 
+    /// The login's home folder (where the folder picker starts).
+    pub fn home(&self) -> Result<String> {
+        let out = self.run_ok(&home_script(), None)?;
+        let home = String::from_utf8_lossy(after_begin(&out)?).trim_end_matches('\n').to_string();
+        if !home.starts_with('/') || home.contains('\n') {
+            bail!("unexpected reply from server");
+        }
+        Ok(home)
+    }
+
     fn run_ok(&self, script: &str, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
         let out = self.run.run(script, stdin)?;
         if out.status.success() {
@@ -69,6 +79,10 @@ pub(crate) fn list_script(dir: &str) -> String {
          if [ -d \"$f\" ]; then printf 'd\\000'; else printf 'f\\000'; fi; printf '%s\\000' \"$f\"; done",
         sh(dir)
     ))
+}
+
+pub(crate) fn home_script() -> String {
+    framed("cd && pwd -P")
 }
 
 pub(crate) fn read_script(path: &str) -> String {
@@ -279,6 +293,15 @@ mod tests {
         assert_eq!(stamp_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; if [ -e "$f" ] || [ -L "$f" ]; then stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f"; fi"##);
         let since = Stamp { mtime_ns: 1_700_000_000_123_456_789, size: 0 };
         assert_eq!(changed_script("/x", since), r##"printf '%s\n' SAFYRE-BEGIN; [ -d '/x' ] && [ -r '/x' ] && [ -x '/x' ] || exit 1; date +%s.%N; find '/x' -mindepth 1 \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e"##);
+    }
+
+    #[test]
+    fn home_is_resolved() {
+        let t = tempfile::tempdir().unwrap();
+        let fs = RemoteFs::with_runner(LocalSh { cwd: Some(t.path().to_path_buf()) });
+        let home = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
+        assert_eq!(fs.home().unwrap(), home.to_string_lossy());
+        assert_eq!(home_script(), r##"printf '%s\n' SAFYRE-BEGIN; cd && pwd -P"##);
     }
 
     #[test]

@@ -4,7 +4,7 @@ A drop-style code editor for Safyre OS (Rust, GTK4). MIT licensed.
 
 ## Crate versions
 
-`gtk4` 0.11 (`v4_14`), `sourceview5` 0.11, `vte4` 0.10, `webkit6` 0.6 (`v2_52`).
+`gtk4` 0.11 (`v4_14`), `sourceview5` 0.11, `vte4` 0.10 (`v0_76`: needs VTE 0.76+, Fedora has 0.84), `webkit6` 0.6 (`v2_52`).
 All four resolve to a single `gtk4` / `glib` (`cargo tree -d` shows no duplicate `gtk4` or `glib`).
 
 ## Editor colour schemes

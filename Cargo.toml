@@ -13,7 +13,7 @@ tempfile = "3"
 similar = "2"
 gtk = { version = "0.11", package = "gtk4", features = ["v4_14"] }
 sourceview5 = "0.11"
-vte4 = "0.10"
+vte4 = { version = "0.10", features = ["v0_76"] }
 webkit6 = { version = "0.6", features = ["v2_52"] }
 
 [lints.rust]
