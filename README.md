@@ -31,12 +31,42 @@ ignore it.
 
 Safyre Code is a code editor for websites, server work and Discord bots. A
 project is a folder on this computer or on a server you reach over SSH. You get
-a file list, tabbed editing with colours, a terminal, an AI panel (only if
-an AI tool is found here, or on the server; pick which per project), a ▶ Run button and a ⟳ Preview
-window that reloads when you save. Files save by themselves about a second after
+a file list, tabbed editing with colours, a terminal, an AI panel, a ▶ Run button
+and a ⟳ Preview window that reloads when you save. Files save by themselves about a second after
 you stop typing. If a file changes outside (say an AI edits it), the changed
 lines glow briefly; if both you and something else changed it, a bar asks which
 version to keep, and nothing is overwritten on its own.
+
+## The window
+
+The window sits inside a drop, the same shape as the meniscus start drop. The
+open files are beads along the top bar, and the panes (files, code, terminal
+and AI) are rounded panes inside the drop's edge. When the window gets small,
+the panes shrink in order (files, then terminal, then AI) until only the AI
+bead is left.
+
+## The AI panel
+
+The AI panel runs an AI tool in a terminal for the project. It works with any
+tool that is installed where the project lives, on this computer or on the
+server. The panel's header menu picks the tool for that project, and the
+header shows which one it is. Safyre Code looks for these, in this order:
+
+- Claude Code (`claude`)
+- Codex (`codex`)
+- Gemini CLI (`gemini`)
+- Aider (`aider`)
+- opencode (`opencode`)
+- Ollama (`ollama run <model>`)
+- Other…, a command you type yourself
+
+If the chosen tool is not installed, the panel offers Install for the tools
+that have an official install command. The command is shown first, and nothing
+runs until you press Install. Tools without one get no Install button.
+
+The − button minimizes the panel to a bead on the right edge. The bead pulses
+while the AI is printing. Click the bead, or press Super+L, to bring the panel
+back. Super+L also hides the panel when it is open.
 
 ## Build and run
 
