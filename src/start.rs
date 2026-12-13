@@ -122,6 +122,8 @@ struct Inner {
     search: gtk::SearchEntry,
     flow: gtk::FlowBox,
     scroll: gtk::ScrolledWindow,
+    /// The projects page: never rebuilt, so bead menus hang off it.
+    page: gtk::Box,
     empty: gtk::Label,
     status: gtk::Label,
     beads: RefCell<Vec<BeadInfo>>,
@@ -208,6 +210,7 @@ impl StartDrop {
                 search: search.clone(),
                 flow,
                 scroll: scroll.clone(),
+                page: projects.clone(),
                 empty,
                 status,
                 beads: RefCell::new(Vec::new()),
@@ -396,9 +399,15 @@ impl StartDrop {
         let remove = gtk::Button::with_label("Remove from list");
         remove.add_css_class("flat");
         let pop = gtk::Popover::builder().child(&remove).has_arrow(false).build();
-        pop.set_parent(&btn);
-        // Remove waits until the popover is off its bead: rebuilding the beads
-        // while the popover is still a child of one frees it under GTK.
+        // On the page, pointing at the bead: a refresh rebuilding the beads
+        // (any time, even between closing and the idle below) never frees
+        // the popover's parent. Remove still waits until it is off the page.
+        let page = &self.inner.page;
+        pop.set_parent(page);
+        if let Some(b) = btn.compute_bounds(page) {
+            let r = gtk::gdk::Rectangle::new(b.x() as i32, b.y() as i32, b.width() as i32, b.height() as i32);
+            pop.set_pointing_to(Some(&r));
+        }
         let removing: Rc<RefCell<Option<Location>>> = Rc::default();
         let (w, r) = (self.downgrade(), removing.clone());
         pop.connect_closed(move |p| {

@@ -39,11 +39,53 @@ pub struct Loaded {
     pub read_only: bool,
 }
 
+/// What the file must be like, right before a write replaces it. The check
+/// is part of the write (same ssh call on a server), so an outside change
+/// landing between our last look and the write is never overwritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// Write whatever is there (the owner chose "Keep mine").
+    Any,
+    /// Only if there is no such file (a new file, or recreating a deleted one).
+    Missing,
+    /// Only if the file still has this stamp (the version we hold).
+    Stamp(Stamp),
+}
+
+impl Expect {
+    /// Whether a file with stamp `now` (None: no file) may be replaced.
+    pub fn allows(self, now: Option<Stamp>) -> bool {
+        match self {
+            Expect::Any => true,
+            Expect::Missing => now.is_none(),
+            Expect::Stamp(s) => now == Some(s),
+        }
+    }
+}
+
+/// A write found the file not as expected and left it alone. Carries the
+/// file's stamp then (None: no file). Find it with `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Changed(pub Option<Stamp>);
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(_) => write!(f, "changed outside"),
+            None => write!(f, "deleted outside"),
+        }
+    }
+}
+
+impl std::error::Error for Changed {}
+
 /// File access for a project; paths are absolute strings.
 pub trait ProjectFs {
     fn list(&self, dir: &str) -> Result<Vec<Entry>>;
     fn read(&self, path: &str) -> Result<Loaded>;
-    fn write(&self, path: &str, bytes: &[u8]) -> Result<Stamp>;
+    /// Replace the file's contents atomically, if it is as `expect` says
+    /// (else [`Changed`], nothing written). Returns the new stamp.
+    fn write(&self, path: &str, bytes: &[u8], expect: Expect) -> Result<Stamp>;
     fn create_dir(&self, path: &str) -> Result<()>;
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     fn remove(&self, path: &str) -> Result<()>;

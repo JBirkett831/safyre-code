@@ -6,7 +6,7 @@
 
 use crate::location::Location;
 use crate::servers::background;
-use crate::ssh::Conn;
+use crate::ssh::{Conn, LOCAL_BIN, SshError};
 use crate::ssh::quote::sh;
 use crate::term;
 use gtk::glib;
@@ -14,14 +14,10 @@ use gtk::prelude::*;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
 use vte4::prelude::*;
 
 /// Anthropic's official install command, run in the panel on a server.
 pub const INSTALL_CLAUDE: &str = "curl -fsSL https://claude.ai/install.sh | bash";
-/// The official installer puts `claude` in ~/.local/bin, which a server's
-/// PATH for non-interactive commands often lacks (Ubuntu/Debian).
-const LOCAL_BIN: &str = "PATH=\"$PATH:$HOME/.local/bin\"";
 /// Installs tmux on Fedora/RHEL or Debian/Ubuntu servers (the owner is root).
 pub const INSTALL_TMUX: &str = "dnf -y install tmux || apt-get install -y tmux";
 
@@ -285,7 +281,7 @@ impl ClaudePanel {
                     }
                     Err(e) => {
                         eprintln!("safyre-code: checking for Claude on {host}: {e}");
-                        p.retry_later(|p| p.start());
+                        p.after_error(&e, |p| p.start());
                     }
                 }
             },
@@ -403,10 +399,22 @@ impl ClaudePanel {
                         p.run(argv(&p.inner.loc, p.inner.conn.as_ref()), Mode::Running);
                     }
                     Ok(_) => p.set_mode(Mode::Stopped),
-                    Err(_) => p.retry_later(|p| p.reattach()),
+                    Err(e) => p.after_error(&e, |p| p.reattach()),
                 }
             },
         );
+    }
+
+    /// A server check failed. Can't reach it: try `again` later on our own.
+    /// Anything else (sign-in needed, the server's identity changed, the
+    /// check itself failed) needs the owner: the window's sign-in offer, then
+    /// "Claude has stopped" with its start-again button.
+    fn after_error(&self, e: &SshError, again: fn(&ClaudePanel)) {
+        if *e == SshError::Down {
+            self.retry_later(again);
+        } else {
+            self.set_mode(Mode::Stopped);
+        }
     }
 
     /// Can't reach the server: show Reconnecting… and try `again` later.
@@ -416,7 +424,7 @@ impl ClaudePanel {
         i.failures.set(n);
         self.set_mode(Mode::Reconnecting);
         let me = Rc::downgrade(&self.inner);
-        let wait = crate::watch::backoff(n).min(Duration::from_secs(30));
+        let wait = crate::watch::backoff(n);
         glib::timeout_add_local_once(wait, move || {
             if let Some(inner) = me.upgrade()
                 && !inner.closed.get()

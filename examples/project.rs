@@ -46,6 +46,11 @@
 //!   tipclose              hide the stand-in tooltip
 //!   complete              open the suggestions popup at the cursor
 //!   tags <line>           print which underline tags cover each character of that line
+//!   unsaved               print each tab's path and whether it holds unsaved text
+//!   rec                   print what the recovery store holds for this project
+//!
+//! `PROJECT_CHECK_STALLS=1` prints `stall <ms>` whenever the main loop was
+//! blocked for more than 100 ms (the window couldn't react meanwhile).
 
 mod common;
 
@@ -67,14 +72,18 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+fn data_dir() -> PathBuf {
+    let data = std::env::var_os("PROJECT_CHECK_DATA").map(PathBuf::from);
+    data.unwrap_or_else(|| std::env::temp_dir().join("safyre-code-project-check"))
+}
+
 fn main() -> glib::ExitCode {
     let arg = std::env::args().nth(1).expect("usage: project <folder | host:/path>");
     let loc = match arg.split_once(':') {
         Some((host, path)) if !arg.starts_with('/') => Location::Remote { host: host.into(), path: path.into() },
         _ => Location::Local(std::fs::canonicalize(&arg).expect("folder exists")),
     };
-    let data = std::env::var_os("PROJECT_CHECK_DATA").map(PathBuf::from);
-    let data = data.unwrap_or_else(|| std::env::temp_dir().join("safyre-code-project-check"));
+    let data = data_dir();
     let app = gtk::Application::builder()
         .application_id("org.safyre.Code.ProjectExample")
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
@@ -94,12 +103,33 @@ fn main() -> glib::ExitCode {
             Location::Local(_) => Rc::new(LocalFs),
             Location::Remote { host, .. } => Rc::new(RemoteFs::new(Conn::new(host))),
         };
+        if std::env::var_os("PROJECT_CHECK_STALLS").is_some() {
+            watch_stalls();
+        }
         let w = ProjectWindow::open(app, &project, fs, shared);
         w.tabs().connect_saved(|p| eprintln!("saved {p}"));
         commands(app, &w);
         w.present();
     });
     app.run_with_args(&["project"])
+}
+
+/// Wall-clock seconds (to line logs up with outside events).
+fn clock() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Print how long the main loop was blocked, when that's over 100 ms.
+fn watch_stalls() {
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    glib::timeout_add_local(Duration::from_millis(20), move || {
+        let now = std::time::Instant::now();
+        let gap = now.duration_since(last.replace(now));
+        if gap > Duration::from_millis(100) {
+            eprintln!("stall {} ms ending at {:.2}", gap.as_millis(), clock());
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 thread_local! {
@@ -124,7 +154,7 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
         let Ok(text) = std::fs::read_to_string(&file) else { return glib::ControlFlow::Continue };
         let _ = std::fs::remove_file(&file);
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            eprintln!("cmd {line}");
+            eprintln!("cmd {line} at {:.2}", clock());
             let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
             match cmd {
                 "shoot" => shoot(&app, &dir, arg),
@@ -180,6 +210,12 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     eprintln!("glow {:?} lines {lines:?}", w.tabs().active_path());
                 }
                 "note" => eprintln!("note {:?} polling {:?}", w.note(), w.watch_polling()),
+                "unsaved" => {
+                    let t = w.tabs();
+                    let v: Vec<(String, bool)> = t.paths().into_iter().map(|p| (p.clone(), t.is_unsaved(&p))).collect();
+                    eprintln!("unsaved {v:?}");
+                }
+                "rec" => eprintln!("rec {:?}", Recovery::new(data_dir().join("recovery")).list(w.location())),
                 "term" => match w.terminals().current() {
                     Some(t) => t.feed_child(arg.replace("\\n", "\n").replace("\\f", "\x0c").as_bytes()),
                     None => eprintln!("no terminal"),

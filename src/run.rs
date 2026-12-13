@@ -366,7 +366,10 @@ impl Run {
     /// The drop is closing. Here the program ends with it; on a server it
     /// keeps running in its session (only the Run tab lets go).
     pub fn close(&self) {
-        self.inner.closed.set(true);
+        // the window calls this on close-request and again on destroy
+        if self.inner.closed.replace(true) {
+            return;
+        }
         self.inner.again.set(false);
         self.hang_up();
     }
@@ -676,7 +679,7 @@ impl Run {
         self.set_state(State::Reconnecting);
         let n = i.failures.get().saturating_add(1);
         i.failures.set(n);
-        let wait = crate::watch::backoff(n).min(Duration::from_secs(30));
+        let wait = crate::watch::backoff(n);
         let me = Rc::downgrade(&self.inner);
         glib::timeout_add_local_once(wait, move || {
             let Some(inner) = me.upgrade() else { return };

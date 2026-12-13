@@ -2,7 +2,9 @@
 //! [`TabModel`]. All file rules live in the model; this file only shows them.
 //!
 //! File access is synchronous on the main thread for now (a slow server
-//! blocks the window while a save or reload runs).
+//! blocks the window while a save or reload runs). While a server doesn't
+//! answer ([`EditorTabs::set_offline`]) nothing tries to save: unsaved text
+//! goes to the recovery store, and saves resume when it answers again.
 
 use super::find::Find;
 use super::{TabModel, TabState, glow};
@@ -56,6 +58,8 @@ struct Inner {
     on_closed: RefCell<Vec<SavedFn>>,
     /// A tab is being closed: its page removal is not a tab switch.
     closing: Cell<bool>,
+    /// The server doesn't answer: hold edits in the recovery store, don't save.
+    offline: Cell<bool>,
 }
 
 struct Tab {
@@ -80,6 +84,12 @@ struct Tab {
     glow: Rc<Cell<u32>>,
 }
 
+/// Whether flushing a dirty tab saves it (else its text only goes to the
+/// recovery store). `force`: also while waiting to retry a failed save.
+fn may_save(offline: bool, state: TabState, force: bool, waiting: bool) -> bool {
+    !offline && matches!(state, TabState::Normal | TabState::Unsaved) && (force || !waiting)
+}
+
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or(path)
 }
@@ -94,7 +104,7 @@ impl EditorTabs {
         let notebook = gtk::Notebook::builder().scrollable(true).show_border(false).hexpand(true).vexpand(true).build();
         notebook.add_css_class("editor-tabs");
         let me = EditorTabs {
-            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), on_opened: RefCell::new(Vec::new()), on_closed: RefCell::new(Vec::new()), closing: Cell::new(false) }),
+            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), on_opened: RefCell::new(Vec::new()), on_closed: RefCell::new(Vec::new()), closing: Cell::new(false), offline: Cell::new(false) }),
         };
         // autosave on tab switch
         let weak = Rc::downgrade(&me.inner);
@@ -275,10 +285,39 @@ impl EditorTabs {
 
     // ---- saving ----
 
+    /// The server stopped answering (true) or answers again (false). While
+    /// offline, autosave, tab switches, focus loss, Ctrl/Super+S and closing
+    /// only copy unsaved text to the recovery store (a save would block the
+    /// window on the dead connection) and the tabs say "reconnecting".
+    /// Coming back, the caller runs [`EditorTabs::flush_now`].
+    pub fn set_offline(&self, offline: bool) {
+        if self.inner.offline.replace(offline) == offline || !offline {
+            return;
+        }
+        for t in self.tabs() {
+            if t.model.borrow().is_dirty() {
+                self.stash(&t);
+            }
+        }
+    }
+
+    /// Whether this tab waits for the owner before it saves (changed
+    /// outside, or deleted).
+    pub fn waits_for_owner(&self, path: &str) -> bool {
+        self.tab(path).is_some_and(|t| matches!(t.model.borrow().state, TabState::Conflict | TabState::Deleted))
+    }
+
     /// Ctrl/Super+S: save the tab in front (a deleted file is recreated).
+    /// Offline it only reaches the recovery store.
     pub fn save_active(&self) {
         if let Some(t) = self.active() {
-            self.save_tab(&t);
+            if self.inner.offline.get() {
+                if t.model.borrow().is_dirty() {
+                    self.stash(&t);
+                }
+            } else {
+                self.save_tab(&t);
+            }
         }
     }
 
@@ -309,7 +348,7 @@ impl EditorTabs {
         if !dirty {
             return;
         }
-        if matches!(state, TabState::Normal | TabState::Unsaved) && (force || !waiting) {
+        if may_save(self.inner.offline.get(), state, force, waiting) {
             self.save_tab(t);
         } else {
             self.stash(t);
@@ -322,7 +361,7 @@ impl EditorTabs {
                 let m = t.model.borrow();
                 (m.due(now), m.dirty_since)
             };
-            if due {
+            if due && !self.inner.offline.get() {
                 self.save_tab(&t);
             } else if let Some(s) = since
                 && t.stashed.get() != Some(s)
@@ -341,7 +380,12 @@ impl EditorTabs {
         t.stashed_at.set(Some(Instant::now()));
         let ok = {
             let mut m = t.model.borrow_mut();
-            match m.stash(&self.inner.rec, &self.inner.loc) {
+            let r = if self.inner.offline.get() {
+                m.hold(&self.inner.rec, &self.inner.loc)
+            } else {
+                m.stash(&self.inner.rec, &self.inner.loc)
+            };
+            match r {
                 Ok(()) => {
                     t.stashed.set(m.dirty_since);
                     true
@@ -750,5 +794,24 @@ impl Tab {
         self.keep.set_visible(m.state == TabState::Conflict);
         self.use_new.set_visible(m.state == TabState::Conflict);
         self.edit_anyway.set_visible(m.state == TabState::Lossy);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_tabs_never_save() {
+        use TabState::*;
+        for st in [Normal, Unsaved, Conflict, Deleted, ReadOnly, CantShow, Lossy] {
+            for force in [false, true] {
+                assert!(!may_save(true, st, force, false), "{st:?}");
+            }
+        }
+        assert!(may_save(false, Normal, false, false));
+        assert!(may_save(false, Unsaved, true, true), "closing tries once more");
+        assert!(!may_save(false, Unsaved, false, true), "waiting to retry");
+        assert!(!may_save(false, Conflict, true, false));
     }
 }

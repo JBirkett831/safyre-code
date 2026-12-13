@@ -171,8 +171,8 @@ struct Inner {
     cwd: Option<PathBuf>,
     /// Tabs made so far (names them).
     made: Cell<u32>,
-    /// What the tabs run.
-    running: RefCell<Vec<Running>>,
+    /// What the shell tabs run, by terminal.
+    running: RefCell<Vec<(glib::WeakRef<vte4::Terminal>, Running)>>,
 }
 
 impl Terminals {
@@ -238,12 +238,15 @@ impl Terminals {
         let i = &self.inner;
         let n = i.made.get() + 1;
         i.made.set(n);
-        let term = self.tab(&if n == 1 { "Terminal".to_string() } else { format!("Terminal {n}") }, || {});
+        let running = Running::default();
+        // × hangs up the shell now and forgets its pid (no hang-up later to
+        // a process group number that may be someone else's by then)
+        let r = running.clone();
+        let term = self.tab(&if n == 1 { "Terminal".to_string() } else { format!("Terminal {n}") }, move || r.hang_up());
         let remote = i.loc.host().is_some();
         let nb = i.notebook.downgrade();
-        let running = Running::default();
-        i.running.borrow_mut().retain(Running::is_running);
-        i.running.borrow_mut().push(running.clone());
+        i.running.borrow_mut().retain(|(_, r)| r.is_running());
+        i.running.borrow_mut().push((term.downgrade(), running.clone()));
         let r = running.clone();
         term.connect_child_exited(move |t, status| {
             r.set(None);
@@ -332,6 +335,12 @@ impl Terminals {
     /// Close the terminal in front.
     pub fn close_current(&self) {
         if let Some(t) = self.current() {
+            // as × does: hang up its shell now
+            for (w, r) in self.inner.running.borrow().iter() {
+                if w.upgrade().as_ref() == Some(&t) {
+                    r.hang_up();
+                }
+            }
             remove(&self.inner.notebook, &t);
         }
     }
@@ -339,7 +348,7 @@ impl Terminals {
     /// The drop is closing: hang up every shell now (the drop may outlive
     /// its widgets a little; a server shell's ssh just ends).
     pub fn stop(&self) {
-        for r in self.inner.running.borrow_mut().drain(..) {
+        for (_, r) in self.inner.running.borrow_mut().drain(..) {
             r.hang_up();
         }
     }

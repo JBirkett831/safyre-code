@@ -9,7 +9,7 @@
 //! worker thread and handed over with [`FileTree::show_listing`].
 
 use crate::editor::view::EditorTabs;
-use crate::fs::{Entry, ProjectFs};
+use crate::fs::{Changed, Entry, Expect, ProjectFs};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
@@ -308,13 +308,18 @@ impl FileTree {
 
     fn show_node(&self, node: &Rc<Node>, got: anyhow::Result<Vec<Entry>>) {
         let store = node.children.borrow_mut().get_or_insert_with(gio::ListStore::new::<glib::BoxedAnyObject>).clone();
-        let entries = got.map(|v| visible(v, self.inner.show_hidden.is_active())).unwrap_or_else(|e| {
-            eprintln!("safyre-code: listing {}: {e:#}", node.path);
-            Vec::new()
-        });
-        self.sync(&store, &node.path, entries);
-        node.loaded.set(true);
         self.inner.dirs.borrow_mut().insert(node.path.clone(), Rc::downgrade(node));
+        match got {
+            Ok(v) => {
+                self.sync(&store, &node.path, visible(v, self.inner.show_hidden.is_active()));
+                node.loaded.set(true);
+            }
+            Err(e) => {
+                // a passing failure: keep what it showed, read it again next time
+                eprintln!("safyre-code: listing {}: {e:#}", node.path);
+                node.loaded.set(false);
+            }
+        }
     }
 
     fn sync(&self, store: &gio::ListStore, dir: &str, entries: Vec<Entry>) {
@@ -362,7 +367,11 @@ impl FileTree {
     /// Make an empty file in `dir` and open it. Err is plain words for the owner.
     pub fn new_file(&self, dir: &str, name: &str) -> Result<String, String> {
         let path = self.free_path(dir, name)?;
-        self.inner.fs.write(&path, b"").map_err(|e| fail("Couldn't make that file", e))?;
+        // never over a file made there since the name was checked
+        self.inner.fs.write(&path, b"", Expect::Missing).map_err(|e| match e.downcast_ref::<Changed>() {
+            Some(_) => "That name is already used here".to_string(),
+            None => fail("Couldn't make that file", e),
+        })?;
         self.refresh_dir(dir);
         if let Err(e) = self.inner.tabs.open(&path) {
             eprintln!("safyre-code: opening {path}: {e:#}");

@@ -1,4 +1,4 @@
-use super::{classify::{classify, HUGE}, sort_entries, Entry, Kind, Loaded, ProjectFs, Stamp, SKIP};
+use super::{classify::{classify, HUGE}, sort_entries, Changed, Entry, Expect, Kind, Loaded, ProjectFs, Stamp, SKIP};
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::{Read, Write};
@@ -39,7 +39,7 @@ impl ProjectFs for LocalFs {
         Ok(Loaded { read_only, ..classify(&bytes, stamp) })
     }
 
-    fn write(&self, path: &str, bytes: &[u8]) -> Result<Stamp> {
+    fn write(&self, path: &str, bytes: &[u8], expect: Expect) -> Result<Stamp> {
         // write through a symlink to the real file, so the link survives
         let real = fs::canonicalize(path).ok();
         let p = real.as_deref().unwrap_or(Path::new(path));
@@ -57,7 +57,24 @@ impl ProjectFs for LocalFs {
             None => 0o666 & !umask(),
         };
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
-        tmp.persist(p).map_err(|e| e.error)?;
+        // the file as it is right now (the temp file goes if we stop here)
+        let now = match fs::metadata(p) {
+            Ok(m) => Some(stamp_of(&m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("checking {}", p.display())),
+        };
+        if !expect.allows(now) {
+            return Err(Changed(now).into());
+        }
+        if expect == Expect::Missing {
+            // a file appearing since that look is never replaced either
+            tmp.persist_noclobber(p).map_err(|e| match e.error.kind() {
+                std::io::ErrorKind::AlreadyExists => Changed(fs::metadata(p).ok().map(|m| stamp_of(&m))).into(),
+                _ => anyhow::Error::from(e.error),
+            })?;
+        } else {
+            tmp.persist(p).map_err(|e| e.error)?;
+        }
         Ok(stamp_of(&fs::metadata(p)?))
     }
 
@@ -174,7 +191,7 @@ mod tests {
         let f = t.path().join("secret");
         fs::write(&f, "old").unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
-        let st = LocalFs.write(&s(&f), b"new text").unwrap();
+        let st = LocalFs.write(&s(&f), b"new text", Expect::Any).unwrap();
         assert_eq!(fs::read_to_string(&f).unwrap(), "new text");
         assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(st.size, 8);
@@ -183,9 +200,37 @@ mod tests {
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 1);
         // new file gets the umask default, not the temp file's 0600
         let g = t.path().join("fresh");
-        LocalFs.write(&s(&g), b"x").unwrap();
+        LocalFs.write(&s(&g), b"x", Expect::Missing).unwrap();
         assert_eq!(fs::metadata(&g).unwrap().permissions().mode() & 0o777, 0o666 & !umask());
         assert_eq!(LocalFs.stamp(&s(&t.path().join("nope"))).unwrap(), None);
+    }
+
+    #[test]
+    fn write_checks_the_file_first() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("a.txt");
+        fs::write(&f, "base").unwrap();
+        let held = LocalFs.stamp(&s(&f)).unwrap().unwrap();
+        // changed outside after we looked: left alone, told what's there now
+        fs::write(&f, "theirs, longer").unwrap();
+        let now = LocalFs.stamp(&s(&f)).unwrap();
+        let e = LocalFs.write(&s(&f), b"mine", Expect::Stamp(held)).unwrap_err();
+        assert_eq!(e.downcast_ref::<Changed>(), Some(&Changed(now)));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "theirs, longer");
+        // a file that appeared is never replaced by a "new" one
+        let e = LocalFs.write(&s(&f), b"mine", Expect::Missing).unwrap_err();
+        assert_eq!(e.downcast_ref::<Changed>(), Some(&Changed(now)));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "theirs, longer");
+        // gone meanwhile: not recreated
+        fs::remove_file(&f).unwrap();
+        let e = LocalFs.write(&s(&f), b"mine", Expect::Stamp(held)).unwrap_err();
+        assert_eq!(e.downcast_ref::<Changed>(), Some(&Changed(None)));
+        assert!(!f.exists());
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 0, "temp file left behind");
+        // as expected: written
+        let st = LocalFs.write(&s(&f), b"mine", Expect::Missing).unwrap();
+        assert_eq!(LocalFs.write(&s(&f), b"mine 2", Expect::Stamp(st)).unwrap().size, 6);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "mine 2");
     }
 
     #[test]
@@ -219,7 +264,7 @@ mod tests {
         let link = t.path().join("link.txt");
         fs::write(&real, "a").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        LocalFs.write(&s(&link), b"b").unwrap();
+        LocalFs.write(&s(&link), b"b", Expect::Any).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "b");
     }

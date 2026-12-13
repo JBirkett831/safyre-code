@@ -5,7 +5,7 @@
 use crate::editor::view::EditorTabs;
 use crate::fs::local::LocalFs;
 use crate::fs::remote::RemoteFs;
-use crate::fs::{Kind, Loaded, ProjectFs, SKIP, Stamp};
+use crate::fs::{Changed, Expect, Kind, Loaded, ProjectFs, SKIP, Stamp};
 use crate::ssh::Conn;
 use crate::ssh::quote::sh;
 use crate::tree::join;
@@ -96,21 +96,18 @@ pub fn parse(out: &str) -> Vec<Hit> {
 /// can't flood the drop either).
 pub const MAX_OUTPUT: usize = 4_000_000;
 
-/// Marks where the reply starts (login shells on servers may print first).
-const BEGIN: &str = "SAFYRE-BEGIN";
-
 /// A script running `git_cmd` in a Git work tree, else `plain_cmd`, in the
 /// project folder; output capped at `lines` lines (if any) and
 /// [`MAX_OUTPUT`] bytes. Git is looked for on each run (one cheap call, so a
 /// later `git init` counts).
 pub fn in_project(root: &str, git_cmd: &str, plain_cmd: &str, lines: Option<usize>) -> String {
     let lines = lines.map(|n| format!(" | head -n {n}")).unwrap_or_default();
-    format!(
-        "printf '%s\\n' {BEGIN}; cd -- {} || exit 1; \
+    crate::ssh::framed(&format!(
+        "cd -- {} || exit 1; \
          if command -v git >/dev/null 2>&1 && [ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]; \
          then {git_cmd}; else {plain_cmd}; fi{lines} | head -c {MAX_OUTPUT}",
         sh(root)
-    )
+    ))
 }
 
 /// The whole search, ready for `sh -c` here or on the server.
@@ -157,9 +154,7 @@ impl Shell {
             Shell::Remote(c) => c.run(script, None).map_err(|e| e.to_string())?,
         };
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let key = format!("{BEGIN}\n");
-        let key = key.as_bytes();
-        let Some(at) = out.stdout.windows(key.len()).position(|w| w == key) else {
+        let Some(reply) = crate::ssh::after_begin(&out.stdout) else {
             eprintln!("safyre-code: search: unexpected reply: {stderr}");
             return Err("Couldn't search here".into());
         };
@@ -168,8 +163,7 @@ impl Shell {
             eprintln!("safyre-code: search: {stderr}");
             return Err("The project folder isn't there any more".into());
         }
-        let body = &out.stdout[at + key.len()..];
-        Ok(Reply { out: String::from_utf8_lossy(body).into_owned(), err: stderr, capped: body.len() >= MAX_OUTPUT })
+        Ok(Reply { out: String::from_utf8_lossy(reply).into_owned(), err: stderr, capped: reply.len() >= MAX_OUTPUT })
     }
 }
 
@@ -377,6 +371,12 @@ pub fn skipped_words(skipped: &[(String, Skip)]) -> String {
     format!("Left alone: {}.", groups.join("; "))
 }
 
+/// Tabs changed by replace-all that can't save until the owner picks.
+pub fn waiting_words(paths: &[String]) -> String {
+    let (verb, tab) = if paths.len() == 1 { ("is", "its open tab") } else { ("are", "their open tabs") };
+    format!("{} {verb} changed in {tab} only, not saved yet: see the note there.", crate::window::file_list(paths))
+}
+
 /// "12 lines in 3 files", or that more were cut off.
 pub fn summary(hits: &[Hit], truncated: bool) -> String {
     let files: std::collections::BTreeSet<&str> = hits.iter().map(|h| h.path.as_str()).collect();
@@ -425,15 +425,11 @@ pub fn write_file(fs: &dyn ProjectFs, path: &str, planned: Option<Planned>, m: &
     if p.count == 0 {
         return Ok(0);
     }
-    match fs.stamp(path) {
-        Ok(Some(s)) if s == p.stamp => {}
-        Ok(_) => return Err(Skip::Changed),
-        Err(e) => {
-            eprintln!("safyre-code: replace: checking {path}: {e:#}");
-            return Err(Skip::NotSaved);
+    // the write checks the stamp itself, in the same step
+    fs.write(path, p.text.as_bytes(), Expect::Stamp(p.stamp)).map(|_| p.count).map_err(|e| {
+        if e.downcast_ref::<Changed>().is_some() {
+            return Skip::Changed;
         }
-    }
-    fs.write(path, p.text.as_bytes()).map(|_| p.count).map_err(|e| {
         eprintln!("safyre-code: replace: writing {path}: {e:#}");
         Skip::NotSaved
     })
@@ -937,26 +933,26 @@ impl SearchPanel {
         let (mut n, mut files) = (0, 0);
         // a file whose tab closed meanwhile is counted again from disk
         let mut to_write: Vec<(String, Option<Planned>)> = Vec::new();
-        for p in open {
+        let mut changed_tabs = Vec::new();
+        // files opened in a tab since counting are changed there instead
+        let all = open.into_iter().map(|p| (p, None)).chain(planned.into_iter().map(|(p, pl)| (p, Some(pl))));
+        for (p, pl) in all {
             match tab_replace(&i.tabs, &p, &m, &with, true, None) {
                 Some(Ok(0)) => {}
-                Some(Ok(k)) => (n, files) = (n + k, files + 1),
+                Some(Ok(k)) => {
+                    (n, files) = (n + k, files + 1);
+                    changed_tabs.push(p);
+                }
                 Some(Err(s)) => skipped.push((p, s)),
-                None => to_write.push((p, None)),
-            }
-        }
-        for (p, pl) in planned {
-            // opened in a tab since counting: change it there instead
-            match tab_replace(&i.tabs, &p, &m, &with, true, None) {
-                Some(Ok(0)) => {}
-                Some(Ok(k)) => (n, files) = (n + k, files + 1),
-                Some(Err(s)) => skipped.push((p, s)),
-                None => to_write.push((p, Some(pl))),
+                None => to_write.push((p, pl)),
             }
         }
         // save the changed tabs now (the usual save rules), so the search
         // run afterwards sees them
         i.tabs.flush();
+        // changed in a tab that can't save by itself now (changed outside or
+        // deleted): say so instead of counting it as done
+        let waiting: Vec<String> = changed_tabs.into_iter().filter(|p| i.tabs.waits_for_owner(p)).collect();
         self.set_note(Some("Replacing…"));
         let shell = i.shell.clone();
         let me = Rc::downgrade(&self.inner);
@@ -978,7 +974,11 @@ impl SearchPanel {
                         Err(s) => skipped.push((path, s)),
                     }
                 }
-                p.done(Some(&outcome(n, files, &skipped)));
+                let mut said = outcome(n, files, &skipped);
+                if !waiting.is_empty() {
+                    said = format!("{said} {}", waiting_words(&waiting));
+                }
+                p.done(Some(&said));
                 p.search(true);
             },
         );
@@ -1185,6 +1185,11 @@ mod tests {
         assert_eq!(question(3, 2), "Replace 3 matches in 2 files?");
         assert_eq!(question(1, 1), "Replace 1 match in 1 file?");
         assert_eq!(outcome(3, 2, &[]), "Replaced 3 in 2 files.");
+        assert_eq!(waiting_words(&["/p/a.txt".into()]), "a.txt is changed in its open tab only, not saved yet: see the note there.");
+        assert_eq!(
+            waiting_words(&["/p/a.txt".into(), "/p/b.txt".into()]),
+            "a.txt and b.txt are changed in their open tabs only, not saved yet: see the note there."
+        );
         let skipped = [
             ("/p/c.js".to_string(), Skip::Changed),
             ("/p/a.png".to_string(), Skip::CantChange),
@@ -1318,9 +1323,9 @@ mod tests {
         let root = format!("{base}/it's $(touch pwned) `x` -rf");
         let fs = RemoteFs::new(conn.clone());
         fs.create_dir(&root).unwrap();
-        fs.write(&format!("{root}/a:b.txt"), b"say $(x) and `y` -rf\n").unwrap();
+        fs.write(&format!("{root}/a:b.txt"), b"say $(x) and `y` -rf\n", Expect::Missing).unwrap();
         fs.create_dir(&format!("{root}/node_modules")).unwrap();
-        fs.write(&format!("{root}/node_modules/m.js"), b"-rf\n").unwrap();
+        fs.write(&format!("{root}/node_modules/m.js"), b"-rf\n", Expect::Missing).unwrap();
         let shell = Shell::Remote(conn.clone());
         for q in ["-rf", "$(x)", "`y`"] {
             let r = shell.run(&script(&root, q, false, true)).unwrap();

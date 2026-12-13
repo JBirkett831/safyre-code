@@ -182,12 +182,11 @@ fn show_row(row: &gtk::Box, on: bool) {
     row.set_can_target(on);
 }
 
-/// `ssh <shared connection> -t -- host true`, giving up on an unreachable
-/// server after 15 s like every other connection.
+/// `ssh <shared connection> -t -- host true`. It usually opens the shared
+/// connection, so it carries the keepalive and gives up on an unreachable
+/// server after 15 s ([`Conn::master_args`]).
 pub fn sign_in_argv(conn: &Conn) -> Vec<String> {
-    let mut v = conn.interactive_argv(Some("true"));
-    v.splice(1..1, ["-o".to_string(), "ConnectTimeout=15".to_string()]);
-    v
+    conn.interactive_argv(Some("true"))
 }
 
 #[cfg(test)]
@@ -199,7 +198,7 @@ mod tests {
         let c = Conn::with_dir("vps", std::path::PathBuf::from("/run/u/sc"));
         assert_eq!(
             sign_in_argv(&c).join(" "),
-            "ssh -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath=/run/u/sc/%C -o ControlPersist=10m -t -- vps true"
+            "ssh -o ControlMaster=auto -o ControlPath=/run/u/sc/%C -o ControlPersist=10m -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -t -- vps true"
         );
     }
 

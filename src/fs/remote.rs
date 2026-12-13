@@ -12,9 +12,10 @@
 //! `write` does not check `-w` on purpose: the UI shows unwritable files
 //! read-only (`Loaded.read_only`), and the owner logs in as root.
 use super::classify::{classify, HUGE};
-use super::{sort_entries, Entry, Kind, Loaded, ProjectFs, Stamp, SKIP};
+use super::{sort_entries, Changed, Entry, Expect, Kind, Loaded, ProjectFs, Stamp, SKIP};
 use crate::ssh::conn::{Conn, Runner, SshError};
 use crate::ssh::quote::sh;
+use crate::ssh::framed;
 use anyhow::{bail, Context, Result};
 
 pub struct RemoteFs<R: Runner = Conn> {
@@ -43,30 +44,24 @@ impl<R: Runner> RemoteFs<R> {
     }
 
     fn run_ok(&self, script: &str, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
-        let out = self.run.run(script, stdin)?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let msg = if msg.is_empty() { format!("exit code {}", out.status.code().unwrap_or(-1)) } else { msg };
-        Err(SshError::Remote(msg).into())
+        ok(self.run.run(script, stdin)?)
     }
 }
 
-const BEGIN: &str = "SAFYRE-BEGIN";
-
-/// Every script that returns data prints this first; the reply is parsed after it.
-fn framed(body: &str) -> String {
-    format!("printf '%s\\n' {BEGIN}; {body}")
+/// The script's output, or its failure as [`SshError::Remote`].
+fn ok(out: std::process::Output) -> Result<Vec<u8>> {
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let msg = if msg.is_empty() { format!("exit code {}", out.status.code().unwrap_or(-1)) } else { msg };
+    Err(SshError::Remote(msg).into())
 }
 
+/// Every script that returns data starts its reply with the
+/// [`crate::ssh::BEGIN`] line; the reply is parsed after it.
 fn after_begin(out: &[u8]) -> Result<&[u8]> {
-    let key = format!("{BEGIN}\n");
-    let k = key.as_bytes();
-    match out.windows(k.len()).position(|w| w == k) {
-        Some(i) => Ok(&out[i + k.len()..]),
-        None => bail!("unexpected reply from server"),
-    }
+    crate::ssh::after_begin(out).context("unexpected reply from server")
 }
 
 /// `stat` of `$f` as "secs[.nanos] size" (nanoseconds where stat has them).
@@ -100,11 +95,34 @@ pub(crate) fn read_script(path: &str) -> String {
     ))
 }
 
-pub(crate) fn write_script(path: &str, len: usize) -> String {
+/// Exit code of a write that found the file not as expected (nothing written).
+const CHANGED_EXIT: i32 = 3;
+
+/// The part of the write script that checks the file right before the
+/// `mv` (on mismatch: temp file removed, "changed <stat or nothing>", exit 3).
+fn expect_check(expect: Expect) -> String {
+    let changed = format!("{{ rm -f -- \"$t\"; printf 'changed %s\\n' \"$c\"; exit {CHANGED_EXIT}; }}");
+    match expect {
+        Expect::Any => String::new(),
+        Expect::Missing => format!(
+            "if [ -e \"$f\" ] || [ -L \"$f\" ]; then c=$({{ {STAT}; }} 2>/dev/null); {changed}; fi; "
+        ),
+        // stat's seconds, padded to 9 decimals as `parse_secs` reads them
+        // (stat may print fewer, or none), then compared as text
+        Expect::Stamp(s) => format!(
+            "c=$({{ {STAT}; }} 2>/dev/null); m=${{c%% *}}; case $m in *.*) ;; *) m=$m.;; esac; \
+             m=${{m}}000000000; m=${{m%\"${{m#*.?????????}}\"}}; [ \"$m ${{c##* }}\" = {} ] || {changed}; ",
+            sh(&format!("{} {}", secs_arg(s), s.size))
+        ),
+    }
+}
+
+pub(crate) fn write_script(path: &str, len: usize, expect: Expect) -> String {
     // `len` is the byte count we send: a dropped connection makes `cat` see
     // EOF early and exit 0, so a short temp file is discarded, never moved over the original.
     // contents on stdin -> temp file in the same folder -> mode/owner of the
-    // old file (or umask default) -> atomic mv. Follows a symlink so the link stays.
+    // old file (or umask default) -> the file still as expected? -> atomic mv.
+    // Follows a symlink so the link stays.
     framed(&format!(
         "f={}; if [ -L \"$f\" ]; then r=$(readlink -f -- \"$f\") && f=$r; fi; \
          if [ -d \"$f\" ]; then echo \"is a folder\" >&2; exit 21; fi; \
@@ -116,8 +134,9 @@ pub(crate) fn write_script(path: &str, len: usize) -> String {
          chmod --reference=\"$f\" \"$t\" 2>/dev/null || chmod \"$(stat -c %a -- \"$f\")\" \"$t\" || {{ rm -f -- \"$t\"; exit 1; }}; \
          chown --reference=\"$f\" \"$t\" 2>/dev/null; \
          else chmod \"$(printf '%o' $((0666 & ~$(umask))))\" \"$t\" || {{ rm -f -- \"$t\"; exit 1; }}; fi; \
-         mv -f -- \"$t\" \"$f\" || {{ rm -f -- \"$t\"; exit 1; }}; {STAT}",
-        sh(path)
+         {}mv -f -- \"$t\" \"$f\" || {{ rm -f -- \"$t\"; exit 1; }}; {STAT}",
+        sh(path),
+        expect_check(expect)
     ))
 }
 
@@ -176,6 +195,7 @@ fn parse_stamp(s: &str) -> Result<Stamp> {
     })
 }
 
+/// Only for deleting: never the whole server.
 fn need_abs(path: &str) -> Result<()> {
     if !path.starts_with('/') || path == "/" {
         bail!("refusing to act on {path:?}");
@@ -211,8 +231,16 @@ impl<R: Runner> ProjectFs for RemoteFs<R> {
         Ok(Loaded { read_only, ..classify(&out[nl + 1..], stamp) })
     }
 
-    fn write(&self, path: &str, bytes: &[u8]) -> Result<Stamp> {
-        let out = self.run_ok(&write_script(path, bytes.len()), Some(bytes)).with_context(|| format!("saving {path}"))?;
+    fn write(&self, path: &str, bytes: &[u8], expect: Expect) -> Result<Stamp> {
+        let out = self.run.run(&write_script(path, bytes.len(), expect), Some(bytes)).with_context(|| format!("saving {path}"))?;
+        if out.status.code() == Some(CHANGED_EXIT)
+            && let Some(now) = crate::ssh::after_begin(&out.stdout).and_then(|r| r.strip_prefix(b"changed "))
+        {
+            let now = String::from_utf8_lossy(now);
+            let now = if now.trim().is_empty() { None } else { Some(parse_stamp(&now)?) };
+            return Err(Changed(now).into());
+        }
+        let out = ok(out).with_context(|| format!("saving {path}"))?;
         parse_stamp(&String::from_utf8_lossy(after_begin(&out)?))
     }
 
@@ -234,7 +262,17 @@ impl<R: Runner> ProjectFs for RemoteFs<R> {
     }
 
     fn changed_since(&self, root: &str, since: Stamp) -> Result<(Vec<String>, Stamp)> {
-        need_abs(root)?;
+        if !root.starts_with('/') {
+            bail!("refusing to act on {root:?}");
+        }
+        if root == "/" {
+            // Scanning a whole server every 2 s would load it down (and /proc
+            // changes all the time): no changes are followed there. That's a
+            // folder matter, not a connection one, but a lost connection still
+            // shows (this round trip fails as such).
+            self.run_ok("true", None).context("checking for changes")?;
+            return Err(SshError::Remote("changes aren't followed for a whole server".into()).into());
+        }
         let out = self.run_ok(&changed_script(root, since), None).context("checking for changes")?;
         let out = after_begin(&out)?;
         let nl = out.iter().position(|b| *b == b'\n').context("unexpected reply from server")?;
@@ -293,11 +331,140 @@ mod tests {
         assert_eq!(remove_script("/a b/it's"), "rm -rf -- '/a b/it'\\''s'");
         assert_eq!(mkdir_script("/x"), "mkdir -- '/x'");
         assert_eq!(read_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; [ -f "$f" ] || { echo "not a file" >&2; exit 2; }; s=$(stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f") || exit 1; if [ -w "$f" ]; then w=1; else w=0; fi; b=0; [ "$(head -c 8192 -- "$f" | tr -dc '\000' | wc -c)" -eq 0 ] || b=1; printf '%s %s %s\n' "$s" "$w" "$b"; [ "$b" = 1 ] || [ "${s##* }" -gt 5242880 ] || head -c 5242881 -- "$f""##);
-        assert_eq!(write_script("/x", 5), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; if [ -L "$f" ]; then r=$(readlink -f -- "$f") && f=$r; fi; if [ -d "$f" ]; then echo "is a folder" >&2; exit 21; fi; d=${f%/*}; [ -n "$d" ] || d=/; t=$(mktemp "$d/.safyre-save-XXXXXX") || exit 1; if ! cat > "$t"; then rm -f -- "$t"; exit 1; fi; [ "$(wc -c < "$t")" -eq 5 ] || { rm -f -- "$t"; echo "upload cut short" >&2; exit 1; }; if [ -e "$f" ]; then chmod --reference="$f" "$t" 2>/dev/null || chmod "$(stat -c %a -- "$f")" "$t" || { rm -f -- "$t"; exit 1; }; chown --reference="$f" "$t" 2>/dev/null; else chmod "$(printf '%o' $((0666 & ~$(umask))))" "$t" || { rm -f -- "$t"; exit 1; }; fi; mv -f -- "$t" "$f" || { rm -f -- "$t"; exit 1; }; stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f""##);
+        assert_eq!(write_script("/x", 5, Expect::Any), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; if [ -L "$f" ]; then r=$(readlink -f -- "$f") && f=$r; fi; if [ -d "$f" ]; then echo "is a folder" >&2; exit 21; fi; d=${f%/*}; [ -n "$d" ] || d=/; t=$(mktemp "$d/.safyre-save-XXXXXX") || exit 1; if ! cat > "$t"; then rm -f -- "$t"; exit 1; fi; [ "$(wc -c < "$t")" -eq 5 ] || { rm -f -- "$t"; echo "upload cut short" >&2; exit 1; }; if [ -e "$f" ]; then chmod --reference="$f" "$t" 2>/dev/null || chmod "$(stat -c %a -- "$f")" "$t" || { rm -f -- "$t"; exit 1; }; chown --reference="$f" "$t" 2>/dev/null; else chmod "$(printf '%o' $((0666 & ~$(umask))))" "$t" || { rm -f -- "$t"; exit 1; }; fi; mv -f -- "$t" "$f" || { rm -f -- "$t"; exit 1; }; stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f""##);
         assert_eq!(list_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; cd -- '/x' || exit 1; for f in * .[!.]* ..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; if [ -d "$f" ]; then printf 'd\000'; else printf 'f\000'; fi; printf '%s\000' "$f"; done"##);
         assert_eq!(stamp_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; if [ -e "$f" ] || [ -L "$f" ]; then stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f"; fi"##);
         let since = Stamp { mtime_ns: 1_700_000_000_123_456_789, size: 0 };
         assert_eq!(changed_script("/x", since), r##"printf '%s\n' SAFYRE-BEGIN; [ -d '/x' ] && [ -r '/x' ] && [ -x '/x' ] || exit 1; date +%s.%N; find -H '/x' -maxdepth 0 -newermt @1700000000.123456789 -printf '%p/\0'; find -H '/x' -mindepth 1 \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type d -newermt @1700000000.123456789 -printf '%p/\0' -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e"##);
+    }
+
+    #[test]
+    fn write_script_checks_shapes() {
+        let st = Stamp { mtime_ns: 1_700_000_000_012_345_678, size: 42 };
+        let w = write_script("/x", 5, Expect::Stamp(st));
+        let check = r##"c=$({ stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f"; } 2>/dev/null); m=${c%% *}; case $m in *.*) ;; *) m=$m.;; esac; m=${m}000000000; m=${m%"${m#*.?????????}"}; [ "$m ${c##* }" = '1700000000.012345678 42' ] || { rm -f -- "$t"; printf 'changed %s\n' "$c"; exit 3; }; mv -f -- "$t" "$f""##;
+        assert!(w.contains(check), "{w}");
+        let w = write_script("/x", 5, Expect::Missing);
+        let check = r##"if [ -e "$f" ] || [ -L "$f" ]; then c=$({ stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f"; } 2>/dev/null); { rm -f -- "$t"; printf 'changed %s\n' "$c"; exit 3; }; fi; mv -f -- "$t" "$f""##;
+        assert!(w.contains(check), "{w}");
+        // the rest is the plain write
+        assert_eq!(w.replace(check, r#"mv -f -- "$t" "$f""#), write_script("/x", 5, Expect::Any));
+    }
+
+    /// Runs like [`LocalSh`], but first does `outside` to the file named in
+    /// the write script: an outside edit landing after our last look.
+    struct Racing<F: Fn()>(F);
+    impl<F: Fn()> Runner for Racing<F> {
+        fn run(&self, script: &str, stdin: Option<&[u8]>) -> Result<Output, SshError> {
+            if script.contains(".safyre-save-") {
+                (self.0)();
+            }
+            LocalSh::default().run(script, stdin)
+        }
+    }
+
+    #[test]
+    fn remote_write_never_overwrites_a_change_after_the_look() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("a.txt");
+        let p = f.to_string_lossy().into_owned();
+        std::fs::write(&f, "base\n").unwrap();
+        let fs = RemoteFs::with_runner(LocalSh::default());
+        let held = fs.stamp(&p).unwrap().unwrap();
+        let theirs = || std::fs::write(&f, "theirs, from Claude\n").unwrap();
+        let racing = RemoteFs::with_runner(Racing(theirs));
+        let e = racing.write(&p, b"mine\n", Expect::Stamp(held)).unwrap_err();
+        let now = fs.stamp(&p).unwrap();
+        assert_eq!(e.downcast_ref::<Changed>(), Some(&Changed(now)), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "theirs, from Claude\n");
+        // a file that appears is never replaced by a new one; one that went is not recreated
+        let e = fs.write(&p, b"mine\n", Expect::Missing).unwrap_err();
+        assert_eq!(e.downcast_ref::<Changed>(), Some(&Changed(now)));
+        let gone = RemoteFs::with_runner(Racing(|| std::fs::remove_file(&f).unwrap()));
+        let e = gone.write(&p, b"mine\n", Expect::Stamp(now.unwrap())).unwrap_err();
+        assert_eq!(e.downcast_ref::<Changed>(), Some(&Changed(None)));
+        assert!(!f.exists());
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0, "temp file left behind");
+        // as expected: written, and the next write expects the new stamp
+        let st = fs.write(&p, b"mine\n", Expect::Missing).unwrap();
+        let st2 = fs.write(&p, b"mine, again\n", Expect::Stamp(st)).unwrap();
+        assert_eq!(fs.stamp(&p).unwrap(), Some(st2));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mine, again\n");
+        assert!(fs.write(&p, b"stale\n", Expect::Stamp(st)).is_err());
+    }
+
+    /// Servers whose `stat` prints whole seconds, or fewer decimals: the
+    /// stamp we hold is padded the same way, so saving still works.
+    #[test]
+    fn write_check_with_coarse_stat() {
+        struct Coarse(&'static str);
+        impl Runner for Coarse {
+            fn run(&self, script: &str, stdin: Option<&[u8]>) -> Result<Output, SshError> {
+                LocalSh::default().run(&script.replace("%.9Y", self.0), stdin)
+            }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("a.txt").to_string_lossy().into_owned();
+        for fmt in ["%Y", "%.3Y", "%.6Y"] {
+            let fs = RemoteFs::with_runner(Coarse(fmt));
+            let st = fs.write(&p, b"one", Expect::Any).unwrap();
+            assert_eq!(fs.read(&p).unwrap().stamp, st);
+            let st = fs.write(&p, b"two", Expect::Stamp(st)).unwrap();
+            fs.write(&p, b"three", Expect::Stamp(st)).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "three", "{fmt}");
+        }
+    }
+
+    /// The editor's save and replace-all over the server script: an outside
+    /// change between our last look and the write is kept, ours waits.
+    #[test]
+    fn tab_save_and_replace_over_remote_script_keep_outside_changes() {
+        use crate::editor::{TabModel, TabState};
+        let t = tempfile::tempdir().unwrap();
+        let proj = t.path().join("proj");
+        std::fs::create_dir(&proj).unwrap();
+        let f = proj.join("a.txt");
+        let p = f.to_string_lossy().into_owned();
+        std::fs::write(&f, "base\n").unwrap();
+        let rec = crate::recovery::Recovery::new(t.path().join("rec"));
+        let loc = crate::location::Location::Remote { host: "web".into(), path: proj.to_string_lossy().into_owned() };
+        let racing = RemoteFs::with_runner(Racing(|| std::fs::write(&f, "theirs\n").unwrap()));
+        let mut tab = TabModel::open(&p, &racing).unwrap();
+        tab.text = "mine\n".into();
+        tab.edited(std::time::Instant::now());
+        assert!(tab.save(&racing, &rec, &loc).is_err());
+        assert_eq!(tab.state, TabState::Conflict);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "theirs\n");
+        assert_eq!(rec.list(&loc), [(p.clone(), "mine\n".to_string())]);
+        // replace-all: counted, then changed outside before the write
+        let m = crate::search::Matcher::new("theirs", false, true).unwrap();
+        let plain = RemoteFs::with_runner(LocalSh::default());
+        let planned = crate::search::count_file(&plain, &p, &m, "ours", &[1]).unwrap();
+        let racing = RemoteFs::with_runner(Racing(|| std::fs::write(&f, "theirs, edited\n").unwrap()));
+        assert_eq!(crate::search::write_file(&racing, &p, Some(planned), &m, "ours", &[1]), Err(crate::search::Skip::Changed));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "theirs, edited\n");
+        // nothing in the way: replaced
+        let planned = crate::search::count_file(&plain, &p, &m, "ours", &[1]).unwrap();
+        assert_eq!(crate::search::write_file(&plain, &p, Some(planned), &m, "ours", &[1]), Ok(1));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "ours, edited\n");
+    }
+
+    #[test]
+    fn whole_server_root_is_a_folder_matter() {
+        let fs = RemoteFs::with_runner(LocalSh::default());
+        let e = fs.changed_since("/", Stamp { mtime_ns: 0, size: 0 }).unwrap_err();
+        // not a connection problem (no Reconnecting… forever)
+        assert!(matches!(e.downcast_ref::<SshError>(), Some(SshError::Remote(_))), "{e:#}");
+        struct Dead;
+        impl Runner for Dead {
+            fn run(&self, _: &str, _: Option<&[u8]>) -> Result<Output, SshError> {
+                Err(SshError::Down)
+            }
+        }
+        // …but a lost connection still shows as one
+        let e = RemoteFs::with_runner(Dead).changed_since("/", Stamp { mtime_ns: 0, size: 0 }).unwrap_err();
+        assert_eq!(e.downcast_ref::<SshError>(), Some(&SshError::Down));
+        assert!(fs.changed_since("rel", Stamp { mtime_ns: 0, size: 0 }).is_err());
     }
 
     #[test]
@@ -318,7 +485,7 @@ mod tests {
         let fs = RemoteFs::with_runner(LocalSh { cwd: Some(cwd.path().to_path_buf()) });
         for n in HOSTILE {
             let p = format!("{d}/{n}");
-            fs.write(&p, format!("body of {n}").as_bytes()).unwrap();
+            fs.write(&p, format!("body of {n}").as_bytes(), Expect::Missing).unwrap();
             assert_eq!(fs.read(&p).unwrap().text, format!("body of {n}"));
             let q = format!("{d}/moved {n}");
             fs.rename(&p, &q).unwrap();
@@ -332,7 +499,7 @@ mod tests {
         assert!(!t.path().join("PWNED").exists());
         let dir = format!("{d}/sub dir $x");
         fs.create_dir(&dir).unwrap();
-        fs.write(&format!("{dir}/f"), b"x").unwrap();
+        fs.write(&format!("{dir}/f"), b"x", Expect::Missing).unwrap();
         fs.remove(&dir).unwrap();
         assert!(!std::path::Path::new(&dir).exists());
         assert!(!t.path().join("PWNED").exists());
@@ -350,7 +517,7 @@ mod tests {
         let f = format!("{d}/secret");
         std::fs::write(&f, "old").unwrap();
         std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let st = fs.write(&f, b"new").unwrap();
+        let st = fs.write(&f, b"new", Expect::Any).unwrap();
         assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o640);
         assert_eq!(st.size, 3);
         assert_eq!(fs.stamp(&f).unwrap(), Some(st));
@@ -358,11 +525,11 @@ mod tests {
         let l = fs.read(&f).unwrap();
         assert_eq!((l.kind, l.text.as_str(), l.stamp, l.read_only), (Kind::Text, "new", st, false));
         // new file: umask default
-        fs.write(&format!("{d}/fresh"), b"x").unwrap();
+        fs.write(&format!("{d}/fresh"), b"x", Expect::Missing).unwrap();
         assert_eq!(std::fs::metadata(format!("{d}/fresh")).unwrap().permissions().mode() & 0o777 & 0o600, 0o600);
         // symlink survives
         std::os::unix::fs::symlink(&f, format!("{d}/link")).unwrap();
-        fs.write(&format!("{d}/link"), b"via link").unwrap();
+        fs.write(&format!("{d}/link"), b"via link", Expect::Any).unwrap();
         assert!(std::fs::symlink_metadata(format!("{d}/link")).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "via link");
         // binary + huge + lossy
@@ -379,7 +546,7 @@ mod tests {
         assert!(fs.read(&format!("{d}/ro")).unwrap().read_only);
         // errors
         assert!(fs.read(&format!("{d}/nope")).is_err());
-        assert!(fs.write(&d, b"x").is_err()); // a folder
+        assert!(fs.write(&d, b"x", Expect::Any).is_err()); // a folder
         assert!(fs.rename(&f, &format!("{d}/fresh")).is_err()); // exists
         assert!(fs.remove("/").is_err() && fs.remove("").is_err() && fs.remove("rel").is_err());
     }
@@ -391,12 +558,12 @@ mod tests {
         let f = format!("{d}/keep");
         std::fs::write(&f, "ORIGINAL").unwrap();
         // the script expects 10 bytes but the "connection" delivers 3
-        let out = LocalSh::default().run(&write_script(&f, 10), Some(b"NEW")).unwrap();
+        let out = LocalSh::default().run(&write_script(&f, 10, Expect::Any), Some(b"NEW")).unwrap();
         assert!(!out.status.success());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "ORIGINAL");
         assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 1, "temp file left behind");
         // and the full count goes through
-        let ok = LocalSh::default().run(&write_script(&f, 3), Some(b"NEW")).unwrap();
+        let ok = LocalSh::default().run(&write_script(&f, 3, Expect::Any), Some(b"NEW")).unwrap();
         assert!(ok.status.success());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "NEW");
         // RemoteFs reports the failure as an error
@@ -407,7 +574,7 @@ mod tests {
             }
         }
         let fs = RemoteFs::with_runner(Cut);
-        assert!(fs.write(&f, b"0123456789").is_err());
+        assert!(fs.write(&f, b"0123456789", Expect::Any).is_err());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "NEW");
     }
 
@@ -494,7 +661,7 @@ mod tests {
         let fs = RemoteFs::with_runner(Noisy);
         assert_eq!(fs.list(&d).unwrap().len(), 1);
         assert_eq!(fs.read(&format!("{d}/a")).unwrap().text, "hi");
-        assert_eq!(fs.write(&format!("{d}/b"), b"x").unwrap().size, 1);
+        assert_eq!(fs.write(&format!("{d}/b"), b"x", Expect::Missing).unwrap().size, 1);
         assert!(fs.stamp(&format!("{d}/a")).unwrap().is_some());
         // a, b and the folder itself
         assert!(fs.changed_since(&d, Stamp { mtime_ns: 0, size: 0 }).unwrap().0.len() == 3);
@@ -560,7 +727,7 @@ mod tests {
         let fs = RemoteFs::new(conn.clone());
         assert!(conn.is_up());
         assert!(fs.list(&d).unwrap().is_empty());
-        let st = fs.write(&format!("{d}/a.txt"), b"hello").unwrap();
+        let st = fs.write(&format!("{d}/a.txt"), b"hello", Expect::Missing).unwrap();
         fs.create_dir(&format!("{d}/sub")).unwrap();
         let l = fs.read(&format!("{d}/a.txt")).unwrap();
         assert_eq!((l.kind, l.text.as_str(), l.stamp, l.read_only), (Kind::Text, "hello", st, false));
@@ -593,7 +760,7 @@ mod tests {
         let fs = RemoteFs::new(conn.clone());
         for n in HOSTILE.iter().copied().chain(["tab\there", "dq\"x\"", "back\\slash"]) {
             let p = format!("{d}/{n}");
-            fs.write(&p, format!("body {n}").as_bytes()).unwrap();
+            fs.write(&p, format!("body {n}").as_bytes(), Expect::Missing).unwrap();
             assert_eq!(fs.read(&p).unwrap().text, format!("body {n}"));
             let q = format!("{d}/sub {n}");
             fs.create_dir(&q).unwrap();
@@ -608,14 +775,32 @@ mod tests {
     }
 
     #[test]
+    fn remote_write_refuses_a_changed_file() {
+        let Some((conn, d)) = gated() else { return };
+        let _c = Cleanup(conn.clone(), d.clone());
+        let fs = RemoteFs::new(conn.clone());
+        let f = format!("{d}/a.txt");
+        let st = fs.write(&f, b"base", Expect::Missing).unwrap();
+        conn.run(&format!("sleep 0.05; printf 'theirs, longer' > {f}"), None).unwrap();
+        let e = fs.write(&f, b"mine", Expect::Stamp(st)).unwrap_err();
+        assert!(matches!(e.downcast_ref::<Changed>(), Some(Changed(Some(_)))), "{e:#}");
+        assert_eq!(fs.read(&f).unwrap().text, "theirs, longer");
+        assert!(fs.write(&f, b"mine", Expect::Missing).is_err());
+        let now = fs.stamp(&f).unwrap().unwrap();
+        fs.write(&f, b"mine", Expect::Stamp(now)).unwrap();
+        assert_eq!(fs.read(&f).unwrap().text, "mine");
+        assert!(fs.list(&d).unwrap().iter().all(|e| !e.name.starts_with(".safyre-save-")));
+    }
+
+    #[test]
     fn remote_write_keeps_mode() {
         let Some((conn, d)) = gated() else { return };
         let _c = Cleanup(conn.clone(), d.clone());
         let fs = RemoteFs::new(conn.clone());
         let f = format!("{d}/secret");
         conn.run(&format!("echo old > {f}; chmod 640 {f}; ln -s {f} {d}/link"), None).unwrap();
-        fs.write(&f, b"new").unwrap();
-        fs.write(&format!("{d}/link"), b"via link").unwrap();
+        fs.write(&f, b"new", Expect::Any).unwrap();
+        fs.write(&format!("{d}/link"), b"via link", Expect::Any).unwrap();
         let o = conn.run(&format!("stat -c '%a %U:%G' {f}; [ -L {d}/link ] && echo link; cat {f}; echo; ls -A {d}"), None).unwrap();
         let me = conn.run("id -un; id -gn", None).unwrap();
         let me: Vec<_> = String::from_utf8_lossy(&me.stdout).lines().map(String::from).collect();
@@ -624,7 +809,7 @@ mod tests {
         // an unwritable file reads as read-only; saving it is a clean failure, file untouched
         conn.run(&format!("chmod 444 {f}; chmod 555 {d}"), None).unwrap();
         assert!(fs.read(&f).unwrap().read_only);
-        assert!(fs.write(&f, b"nope").is_err());
+        assert!(fs.write(&f, b"nope", Expect::Any).is_err());
         conn.run(&format!("chmod 755 {d}"), None).unwrap();
         assert_eq!(fs.read(&f).unwrap().text, "via link");
     }
@@ -635,9 +820,9 @@ mod tests {
         let _c = Cleanup(conn.clone(), d.clone());
         let fs = RemoteFs::new(conn.clone());
         conn.run(&format!("mkdir -p {d}/src {d}/node_modules {d}/.git"), None).unwrap();
-        fs.write(&format!("{d}/src/a b.rs"), b"a").unwrap();
-        fs.write(&format!("{d}/node_modules/x.js"), b"x").unwrap();
-        fs.write(&format!("{d}/.git/HEAD"), b"x").unwrap();
+        fs.write(&format!("{d}/src/a b.rs"), b"a", Expect::Missing).unwrap();
+        fs.write(&format!("{d}/node_modules/x.js"), b"x", Expect::Missing).unwrap();
+        fs.write(&format!("{d}/.git/HEAD"), b"x", Expect::Missing).unwrap();
         // the returned stamp is 1 s behind the clock, so age the files first
         conn.run(&format!("touch -d '30 seconds ago' {d}/src/a\\ b.rs {d}/node_modules/x.js {d}/.git/HEAD {d}/src {d}/node_modules {d}/.git {d}"), None).unwrap();
         let zero = Stamp { mtime_ns: 0, size: 0 };
@@ -647,7 +832,7 @@ mod tests {
         assert!(c2.is_empty(), "{c2:?}");
         assert!(now2 >= now);
         conn.run("sleep 0.05", None).unwrap();
-        fs.write(&format!("{d}/src/c.rs"), b"c").unwrap();
+        fs.write(&format!("{d}/src/c.rs"), b"c", Expect::Missing).unwrap();
         let (c3, _) = fs.changed_since(&d, now2).unwrap();
         // a new file: its folder's list changed too
         assert_eq!(c3, vec![format!("{d}/src/"), format!("{d}/src/c.rs")]);

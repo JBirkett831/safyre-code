@@ -8,7 +8,7 @@ pub mod glow;
 pub mod view;
 
 use crate::conflict::{self, Action};
-use crate::fs::{Kind, Loaded, ProjectFs, Stamp};
+use crate::fs::{Changed, Expect, Kind, Loaded, ProjectFs, Stamp};
 use crate::location::Location;
 use crate::recovery::Recovery;
 use crate::ssh::SshError;
@@ -162,6 +162,17 @@ impl TabModel {
         !self.is_dirty() || !self.backup_failed
     }
 
+    /// The server doesn't answer: put the unsaved text in the recovery store
+    /// and say "reconnecting" instead of trying to save. Saving picks up
+    /// again when it answers.
+    pub fn hold(&mut self, rec: &Recovery, loc: &Location) -> Result<()> {
+        if self.is_dirty() && matches!(self.state, TabState::Normal | TabState::Unsaved) {
+            self.state = TabState::Unsaved;
+            self.problem = Some(SaveProblem::Connection);
+        }
+        self.stash(rec, loc)
+    }
+
     /// Put the unsaved text in the recovery store (for states that don't autosave).
     pub fn stash(&mut self, rec: &Recovery, loc: &Location) -> Result<()> {
         if self.is_dirty() { self.backup(rec, loc) } else { Ok(()) }
@@ -174,9 +185,10 @@ impl TabModel {
     }
 
     /// Save if there is something to save; Ok(true) when the file was written.
-    /// Recovery copy first; the disk is re-checked right before writing so an
-    /// outside change is never overwritten. In Deleted state this recreates the
-    /// file. Conflict, ReadOnly, CantShow and Lossy never write.
+    /// Recovery copy first; the write itself checks the disk still holds the
+    /// version we loaded (one step, so an outside change is never
+    /// overwritten). In Deleted state this recreates the file, only if none
+    /// turned up meanwhile. Conflict, ReadOnly, CantShow and Lossy never write.
     pub fn save(&mut self, fs: &dyn ProjectFs, rec: &Recovery, loc: &Location) -> Result<bool> {
         match self.state {
             TabState::CantShow | TabState::ReadOnly | TabState::Lossy => {
@@ -193,23 +205,40 @@ impl TabModel {
             return Ok(false);
         }
         let put = self.backup(rec, loc);
-        // never write over something we haven't seen
-        let disk = match fs.stamp(&self.path) {
-            Ok(d) => d,
-            Err(e) => return Err(self.failed(e, put, loc)),
-        };
-        match disk {
-            None if self.state != TabState::Deleted => {
-                self.state = TabState::Deleted;
-                return Err(with_put(anyhow!("deleted outside"), put));
+        let mut expect = if self.state == TabState::Deleted { Expect::Missing } else { Expect::Stamp(self.loaded) };
+        // a second try only after the disk turned out to be fine after all
+        for _ in 0..2 {
+            let now = match fs.write(&self.path, self.text.as_bytes(), expect) {
+                Ok(stamp) => {
+                    self.landed(stamp, put, rec, loc);
+                    return Ok(true);
+                }
+                Err(e) => match e.downcast_ref::<Changed>() {
+                    Some(&Changed(now)) => now,
+                    None => return Err(self.failed(e, put, loc)),
+                },
+            };
+            match now {
+                None if self.state != TabState::Deleted => {
+                    self.state = TabState::Deleted;
+                    return Err(with_put(anyhow!("deleted outside"), put));
+                }
+                // a deleted file put back just as we had it
+                Some(d) if d == self.loaded => expect = Expect::Stamp(d),
+                Some(d) if self.disk_matches(fs, d) => {
+                    self.landed(d, put, rec, loc);
+                    return Ok(true);
+                }
+                Some(_) => {
+                    self.state = TabState::Conflict;
+                    return Err(with_put(anyhow!("changed outside"), put));
+                }
+                // gone again while recreating it
+                None => expect = Expect::Missing,
             }
-            Some(d) if d != self.loaded && !self.disk_matches(fs, d) => {
-                self.state = TabState::Conflict;
-                return Err(with_put(anyhow!("changed outside"), put));
-            }
-            _ => {}
         }
-        self.write(fs, rec, loc, put).map(|()| true)
+        // the file keeps changing under us: try again later
+        Err(self.failed(anyhow!("changed outside while saving"), put, loc))
     }
 
     /// The disk changed under us but already holds exactly our text (e.g. a
@@ -224,25 +253,20 @@ impl TabModel {
         }
     }
 
-    fn write(&mut self, fs: &dyn ProjectFs, rec: &Recovery, loc: &Location, put: Result<()>) -> Result<()> {
-        match fs.write(&self.path, self.text.as_bytes()) {
-            Ok(stamp) => {
-                if let Err(e) = put {
-                    // saved anyway, so nothing is lost; still worth knowing
-                    eprintln!("safyre-code: recovery copy of {} failed: {e:#}", self.path);
-                }
-                rec.take(loc, &self.path);
-                self.loaded = stamp;
-                self.dirty_since = None;
-                self.retry_at = None;
-                self.problem = None;
-                self.backup_failed = false;
-                self.restored = false;
-                self.state = self.resting_state();
-                Ok(())
-            }
-            Err(e) => Err(self.failed(e, put, loc)),
+    /// Our text is on disk with this stamp.
+    fn landed(&mut self, stamp: Stamp, put: Result<()>, rec: &Recovery, loc: &Location) {
+        if let Err(e) = put {
+            // saved anyway, so nothing is lost; still worth knowing
+            eprintln!("safyre-code: recovery copy of {} failed: {e:#}", self.path);
         }
+        rec.take(loc, &self.path);
+        self.loaded = stamp;
+        self.dirty_since = None;
+        self.retry_at = None;
+        self.problem = None;
+        self.backup_failed = false;
+        self.restored = false;
+        self.state = self.resting_state();
     }
 
     fn failed(&mut self, e: anyhow::Error, put: Result<()>, loc: &Location) -> anyhow::Error {
@@ -306,7 +330,13 @@ impl TabModel {
     /// "Keep mine": write our text over the outside change.
     pub fn keep_mine(&mut self, fs: &dyn ProjectFs, rec: &Recovery, loc: &Location) -> Result<()> {
         let put = self.backup(rec, loc);
-        self.write(fs, rec, loc, put)
+        match fs.write(&self.path, self.text.as_bytes(), Expect::Any) {
+            Ok(stamp) => {
+                self.landed(stamp, put, rec, loc);
+                Ok(())
+            }
+            Err(e) => Err(self.failed(e, put, loc)),
+        }
     }
 
     /// "Use the new version": drop our edits and reload from disk.
@@ -402,7 +432,7 @@ mod tests {
         fn read(&self, p: &str) -> Result<Loaded> {
             LocalFs.read(p)
         }
-        fn write(&self, _: &str, _: &[u8]) -> Result<Stamp> {
+        fn write(&self, _: &str, _: &[u8], _: Expect) -> Result<Stamp> {
             Err(self.0())
         }
         fn create_dir(&self, _: &str) -> Result<()> {
@@ -678,6 +708,106 @@ mod tests {
         tab.save(&LocalFs, &y.rec, &y.loc).unwrap();
         assert_eq!(disk(&y.f), b"mine\n");
         assert!(y.rec.list(&y.loc).is_empty());
+    }
+
+    /// LocalFs, but `outside` runs to the file just before each write: an
+    /// outside edit landing after our last look at the disk.
+    struct Racing<F: Fn(&str)>(F);
+    impl<F: Fn(&str)> ProjectFs for Racing<F> {
+        fn list(&self, d: &str) -> Result<Vec<Entry>> {
+            LocalFs.list(d)
+        }
+        fn read(&self, p: &str) -> Result<Loaded> {
+            LocalFs.read(p)
+        }
+        fn write(&self, p: &str, b: &[u8], e: Expect) -> Result<Stamp> {
+            (self.0)(p);
+            LocalFs.write(p, b, e)
+        }
+        fn create_dir(&self, p: &str) -> Result<()> {
+            LocalFs.create_dir(p)
+        }
+        fn rename(&self, a: &str, b: &str) -> Result<()> {
+            LocalFs.rename(a, b)
+        }
+        fn remove(&self, p: &str) -> Result<()> {
+            LocalFs.remove(p)
+        }
+        fn changed_since(&self, r: &str, s: Stamp) -> Result<(Vec<String>, Stamp)> {
+            LocalFs.changed_since(r, s)
+        }
+        fn stamp(&self, p: &str) -> Result<Option<Stamp>> {
+            LocalFs.stamp(p)
+        }
+    }
+
+    #[test]
+    fn save_never_overwrites_a_change_landing_mid_save() {
+        let x = fixture(b"base\n");
+        let mut tab = TabModel::open(&x.f, &LocalFs).unwrap();
+        tab.text = "mine\n".into();
+        tab.edited(Instant::now());
+        let theirs = Racing(|p: &str| std::fs::write(p, "theirs, from the terminal\n").unwrap());
+        assert!(tab.save(&theirs, &x.rec, &x.loc).is_err());
+        assert_eq!(tab.state, TabState::Conflict);
+        assert_eq!(disk(&x.f), b"theirs, from the terminal\n");
+        assert_eq!(x.rec.list(&x.loc), [(x.f.clone(), "mine\n".to_string())]);
+        // deleted mid-save: Deleted, not recreated
+        let y = fixture(b"base\n");
+        let mut tab = TabModel::open(&y.f, &LocalFs).unwrap();
+        tab.text = "mine\n".into();
+        tab.edited(Instant::now());
+        let gone = Racing(|p: &str| std::fs::remove_file(p).unwrap());
+        assert!(tab.save(&gone, &y.rec, &y.loc).is_err());
+        assert_eq!(tab.state, TabState::Deleted);
+        assert!(!Path::new(&y.f).exists());
+        // recreating, and a file turns up meanwhile: the owner picks
+        let other = Racing(|p: &str| std::fs::write(p, "someone else's\n").unwrap());
+        assert!(tab.save(&other, &y.rec, &y.loc).is_err());
+        assert_eq!(tab.state, TabState::Conflict);
+        assert_eq!(disk(&y.f), b"someone else's\n");
+        // the change already holds exactly our text (a lost reply): adopted
+        let z = fixture(b"base\n");
+        let mut tab = TabModel::open(&z.f, &LocalFs).unwrap();
+        tab.text = "mine\n".into();
+        tab.edited(Instant::now());
+        let same = Racing(|p: &str| {
+            if std::fs::read(p).unwrap() == b"base\n" {
+                std::fs::write(p, "mine\n").unwrap();
+            }
+        });
+        assert!(tab.save(&same, &z.rec, &z.loc).unwrap());
+        assert_eq!((tab.state, tab.is_dirty()), (TabState::Normal, false));
+        assert_eq!(Some(tab.loaded), LocalFs.stamp(&z.f).unwrap());
+        assert!(z.rec.list(&z.loc).is_empty());
+    }
+
+    #[test]
+    fn hold_keeps_text_without_saving() {
+        let x = fixture(b"base\n");
+        let mut tab = TabModel::open(&x.f, &LocalFs).unwrap();
+        tab.hold(&x.rec, &x.loc).unwrap();
+        assert_eq!((tab.state, tab.note()), (TabState::Normal, None), "clean tabs stay as they are");
+        tab.text = "mine\n".into();
+        tab.edited(Instant::now());
+        tab.hold(&x.rec, &x.loc).unwrap();
+        assert_eq!(tab.state, TabState::Unsaved);
+        assert_eq!(tab.note(), Some("Not saved yet — reconnecting…"));
+        assert_eq!(disk(&x.f), b"base\n");
+        assert_eq!(x.rec.list(&x.loc), [(x.f.clone(), "mine\n".to_string())]);
+        assert!(tab.safe_to_drop());
+        // a conflict stays a conflict
+        let mut c = TabModel::open(&x.f, &LocalFs).unwrap();
+        c.text = "other\n".into();
+        c.edited(Instant::now());
+        c.state = TabState::Conflict;
+        c.hold(&x.rec, &x.loc).unwrap();
+        assert_eq!(c.state, TabState::Conflict);
+        // back online: the held tab saves as usual
+        assert!(tab.due(Instant::now() + AUTOSAVE_AFTER));
+        assert!(tab.save(&LocalFs, &x.rec, &x.loc).unwrap());
+        assert_eq!(disk(&x.f), b"mine\n");
+        assert_eq!((tab.state, tab.note()), (TabState::Normal, None));
     }
 
     #[test]

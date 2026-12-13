@@ -1,11 +1,8 @@
 //! Which language server suits a file, and whether one is installed.
 
+use crate::ssh::LOCAL_BIN;
 use crate::ssh::quote::sh;
 use std::collections::BTreeSet;
-
-/// A server project's language servers are often in ~/.local/bin, which a
-/// server's PATH for non-interactive commands may lack.
-const LOCAL_BIN: &str = "PATH=\"$PATH:$HOME/.local/bin\"";
 
 /// Testing only (debug builds): run this command as the server for every
 /// language, e.g. `python3 tests/fixtures/fake_lsp.py`.
@@ -104,12 +101,14 @@ pub fn found_here(programs: &[String]) -> BTreeSet<String> {
 /// parent process is shared by every channel of the shared connection, so
 /// watching it would only catch the whole connection going.) The script ends
 /// as soon as the server does, so a server that dies shows up as ssh ending.
+/// The FIFO's folder goes however the script ends (killed included).
 pub fn remote_script(root: &str, cmd: &str) -> String {
     format!(
-        "cd {} && {LOCAL_BIN} && d=$(mktemp -d) && mkfifo \"$d/in\" && {{ \
+        "cd {} && {LOCAL_BIN} && d=$(mktemp -d) && trap 'rm -rf \"$d\"' EXIT && trap 'exit 129' HUP && trap 'exit 143' TERM && \
+         mkfifo \"$d/in\" && {{ \
          {cmd} <\"$d/in\" & p=$!; \
          {{ cat >\"$d/in\"; kill $p; sleep 2; kill -9 $p; }} <&0 >/dev/null 2>&1 & c=$!; \
-         wait $p; s=$?; kill $c 2>/dev/null; rm -rf \"$d\"; exit $s; }}",
+         wait $p; s=$?; kill $c 2>/dev/null; exit $s; }}",
         sh(root)
     )
 }
@@ -206,6 +205,41 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         (out, input)
+    }
+
+    /// The start script killed (ssh session torn down): its FIFO folder goes too.
+    #[test]
+    fn killed_start_script_leaves_no_fifo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifos = tempfile::tempdir().unwrap();
+        for sig in [rustix::process::Signal::TERM, rustix::process::Signal::HUP] {
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(remote_script(&tmp.path().to_string_lossy(), "sleep 30"))
+                .env("HOME", tmp.path())
+                .env("TMPDIR", fifos.path())
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let t = std::time::Instant::now();
+            while std::fs::read_dir(fifos.path()).unwrap().count() == 0 {
+                assert!(t.elapsed() < std::time::Duration::from_secs(5), "never started");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+            rustix::process::kill_process(pid, sig).unwrap();
+            let t = std::time::Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(t.elapsed() < std::time::Duration::from_secs(5), "script didn't end on {sig:?}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            // our end closes: the relay stops the server
+            drop(child.stdin.take());
+            assert_eq!(std::fs::read_dir(fifos.path()).unwrap().count(), 0, "FIFO folder left after {sig:?}");
+        }
     }
 
     /// A server that ignores `exit` and the end of its input still goes

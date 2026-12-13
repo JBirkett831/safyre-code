@@ -40,6 +40,10 @@ pub const QUIET: Duration = Duration::from_millis(200);
 pub const MAX_WAIT: Duration = Duration::from_secs(1);
 /// How often a server (or a huge local project) is asked what changed.
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
+/// A server check still unanswered after this: the server counts as not
+/// answering (Reconnecting…, edits held) until it does. A normal check takes
+/// well under a second; a silent connection can hang a check for 45 s.
+pub const SLOW_CHECK: Duration = Duration::from_secs(5);
 /// More folders than this: poll instead of one monitor per folder (each
 /// monitor is an inotify watch; the default limit is shared by every app).
 pub const MAX_MONITORS: usize = 2000;
@@ -260,6 +264,9 @@ struct Server {
     link: Cell<Link>,
     /// Check now instead of finishing the wait.
     poke: Cell<bool>,
+    /// Counts checks started and ended: a slow-check timer only acts if no
+    /// check started or ended since it was set.
+    checks: Cell<u64>,
 }
 
 struct State {
@@ -310,6 +317,7 @@ impl Watcher {
             on_status: Box::new(on_status),
             link: Cell::new(Link::default()),
             poke: Cell::new(false),
+            checks: Cell::new(0),
         };
         let st = State::new(root, fs, tabs, tree, Some(server));
         // a save getting through means the server is back: check now
@@ -586,6 +594,8 @@ impl State {
             if l.status == Status::Fine {
                 eprintln!("safyre-code: {} answers again", sv.conn.host());
             }
+            // before the flush below: saving works again
+            self.tabs.set_offline(l.status != Status::Fine);
             (sv.on_status)(l.status);
         }
         if fx.poll_now {
@@ -601,6 +611,32 @@ impl State {
                     st.link(LinkEvent::SignInDone(ok));
                 }
             });
+        }
+    }
+
+    /// A server check is starting: if it hangs (a connection gone silent),
+    /// say so after [`SLOW_CHECK`] instead of waiting for ssh to give up.
+    fn check_started(self: &Rc<Self>) {
+        let Some(sv) = &self.server else { return };
+        let n = sv.checks.get() + 1;
+        sv.checks.set(n);
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(SLOW_CHECK, move || {
+            let Some(st) = me.upgrade() else { return };
+            if st.stopped.get() || st.server.as_ref().is_none_or(|sv| sv.checks.get() != n) {
+                return;
+            }
+            if st.server.as_ref().is_some_and(|sv| sv.link.get().status == Status::Fine) {
+                eprintln!("safyre-code: {} isn't answering", st.server.as_ref().map_or("", |sv| sv.conn.host()));
+            }
+            st.link(LinkEvent::Down);
+        });
+    }
+
+    /// The check started last has answered (or failed).
+    fn check_ended(&self) {
+        if let Some(sv) = &self.server {
+            sv.checks.set(sv.checks.get() + 1);
         }
     }
 
@@ -663,6 +699,9 @@ async fn poll_loop(me: Weak<State>, root: String, src: Source) {
     let mut first = true;
     let mut failures = 0u32;
     loop {
+        if let Some(st) = me.upgrade() {
+            st.check_started();
+        }
         let (s, r) = (src.clone(), root.clone());
         let got = gio::spawn_blocking(move || s.fs().changed_since(&r, since))
             .await
@@ -671,6 +710,7 @@ async fn poll_loop(me: Weak<State>, root: String, src: Source) {
         if st.stopped.get() {
             return;
         }
+        st.check_ended();
         let changes = match got {
             Ok((mut changes, now)) => {
                 since = now;

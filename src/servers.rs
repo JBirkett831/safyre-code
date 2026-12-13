@@ -288,7 +288,9 @@ pub fn connect(drop: &StartDrop, host: &str, then: impl FnOnce(Conn) + 'static) 
     let c = conn.clone();
     let w = drop.downgrade();
     background(
-        move || if c.is_up() { Ok(()) } else { c.run("true", None).map(|_| ()) },
+        // a real round trip: a shared connection can look up (`-O check`
+        // only asks the local socket) while its server has gone silent
+        move || c.run("true", None).map(|_| ()),
         move |r: Result<(), SshError>| {
             let Some(d) = w.upgrade() else { return };
             d.set_busy(None);

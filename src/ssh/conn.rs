@@ -100,6 +100,9 @@ fn control_dir() -> Option<PathBuf> {
     }
 }
 
+/// Give up on a server that stays silent (keepalive) or doesn't answer at all.
+const KEEPALIVE: [&str; 3] = ["ServerAliveInterval=15", "ServerAliveCountMax=3", "ConnectTimeout=15"];
+
 impl Conn {
     pub fn new(host: &str) -> Conn {
         Conn { host: host.to_string(), dir: control_dir() }
@@ -114,19 +117,30 @@ impl Conn {
         &self.host
     }
 
+    /// Options for every ssh we run to this host. Any of them may be the
+    /// one that opens the shared connection, and that one's settings hold
+    /// for all: so each carries the keepalive (a silent server is given up
+    /// on after 45 s, and every waiting call fails then instead of hanging)
+    /// and the connect timeout.
     pub fn master_args(&self) -> Vec<String> {
-        let Some(dir) = &self.dir else {
-            return ["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from).to_vec();
+        let mut v: Vec<String> = match &self.dir {
+            None => ["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from).to_vec(),
+            Some(dir) => {
+                let dir = dir.to_string_lossy().replace('%', "%%");
+                vec![
+                    "-o".into(),
+                    "ControlMaster=auto".into(),
+                    "-o".into(),
+                    format!("ControlPath={dir}/%C"),
+                    "-o".into(),
+                    "ControlPersist=10m".into(),
+                ]
+            }
         };
-        let dir = dir.to_string_lossy().replace('%', "%%");
-        vec![
-            "-o".into(),
-            "ControlMaster=auto".into(),
-            "-o".into(),
-            format!("ControlPath={dir}/%C"),
-            "-o".into(),
-            "ControlPersist=10m".into(),
-        ]
+        for o in KEEPALIVE {
+            v.extend(["-o".to_string(), o.to_string()]);
+        }
+        v
     }
 
     pub fn is_up(&self) -> bool {
@@ -148,8 +162,7 @@ impl Conn {
     pub fn run(&self, script: &str, stdin: Option<&[u8]>) -> Result<Output, SshError> {
         let mut cmd = Command::new("ssh");
         cmd.args(self.master_args())
-            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"])
-            .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
+            .args(["-o", "BatchMode=yes"])
             .arg("--")
             .arg(&self.host)
             // the login shell only ever sees `sh -c '<one quoted word>'`
@@ -258,17 +271,20 @@ mod tests {
         assert_eq!(control_dir_path(None, 7), PathBuf::from("/tmp/safyre-code-7"));
         assert_eq!(control_dir_path(Some(""), 7), PathBuf::from("/tmp/safyre-code-7"));
         let c = Conn::with_dir("web 1", PathBuf::from("/run/u/safyre-code"));
+        const KA: &str = "-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=15";
         assert_eq!(
             c.master_args().join(" "),
-            "-o ControlMaster=auto -o ControlPath=/run/u/safyre-code/%C -o ControlPersist=10m"
+            format!("-o ControlMaster=auto -o ControlPath=/run/u/safyre-code/%C -o ControlPersist=10m {KA}")
         );
+        // terminals, Claude, Run and the sign-in drop may open the shared
+        // connection too: they carry the keepalive as well
         assert_eq!(
-            c.interactive_argv(Some("tmux attach")).join("|"),
-            "ssh|-o|ControlMaster=auto|-o|ControlPath=/run/u/safyre-code/%C|-o|ControlPersist=10m|-t|--|web 1|tmux attach"
+            c.interactive_argv(Some("tmux attach")).join(" "),
+            format!("ssh -o ControlMaster=auto -o ControlPath=/run/u/safyre-code/%C -o ControlPersist=10m {KA} -t -- web 1 tmux attach")
         );
         assert_eq!(c.interactive_argv(None).last().unwrap(), "web 1");
         let none = Conn { host: "h".into(), dir: None };
-        assert_eq!(none.master_args().join(" "), "-o ControlMaster=no -o ControlPath=none");
+        assert_eq!(none.master_args().join(" "), format!("-o ControlMaster=no -o ControlPath=none {KA}"));
         let odd = Conn::with_dir("h", PathBuf::from("/a%b"));
         assert!(odd.master_args()[3].contains("/a%%b/%C"));
     }

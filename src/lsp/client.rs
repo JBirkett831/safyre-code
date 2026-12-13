@@ -518,8 +518,7 @@ impl Lsp {
             Some(conn) => {
                 let mut c = Command::new("ssh");
                 c.args(conn.master_args())
-                    .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15"])
-                    .args(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
+                    .args(["-o", "BatchMode=yes"])
                     .args(["-T", "--", conn.host()])
                     .arg(format!("sh -c {}", sh(&servers::remote_script(&i.root, cmd))));
                 c
