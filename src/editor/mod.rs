@@ -90,6 +90,19 @@ impl TabModel {
         t
     }
 
+    /// Recovered text for a file that no longer exists (deleted or renamed
+    /// while it held unsaved text): a Deleted tab holding the text, as it was
+    /// when the drop closed. Never autosaved; saving recreates the file, and
+    /// if a file turns up there meanwhile the owner picks.
+    pub fn recovered_missing(path: &str, text: String, now: Instant) -> TabModel {
+        let l = Loaded { text, kind: Kind::Text, stamp: Stamp { mtime_ns: 0, size: 0 }, read_only: false };
+        let mut t = TabModel::from_loaded(path, l);
+        t.state = TabState::Deleted;
+        t.restored = true;
+        t.edited(now);
+        t
+    }
+
     pub fn open(path: &str, fs: &dyn ProjectFs) -> Result<TabModel> {
         Ok(TabModel::from_loaded(path, fs.read(path)?))
     }
@@ -246,6 +259,7 @@ impl TabModel {
             TabState::Normal | TabState::Unsaved if no_backup => "Not saved yet — and no backup copy",
             TabState::Normal => return None,
             TabState::Conflict if no_backup => "Changed outside, and no backup copy of yours —",
+            TabState::Conflict if self.restored => "Kept from last time —",
             TabState::Conflict => "Changed outside —",
             TabState::Deleted if no_backup => "Deleted — and no backup copy of your changes",
             TabState::Deleted => "Deleted",
@@ -615,6 +629,7 @@ mod tests {
         tab.restore("mine\n".into(), now, &x.rec, &x.loc);
         assert_eq!((tab.state, tab.text.as_str()), (TabState::Conflict, "mine\n"));
         assert!(tab.is_dirty());
+        assert_eq!(tab.note(), Some("Kept from last time —"));
         // the watcher finding the file unchanged doesn't pick for the owner
         let disk_now = LocalFs.stamp(&x.f).unwrap();
         assert_eq!(tab.external(disk_now, &LocalFs), crate::conflict::Action::Nothing);
@@ -663,6 +678,37 @@ mod tests {
         tab.save(&LocalFs, &y.rec, &y.loc).unwrap();
         assert_eq!(disk(&y.f), b"mine\n");
         assert!(y.rec.list(&y.loc).is_empty());
+    }
+
+    #[test]
+    fn recovered_text_for_a_missing_file() {
+        let x = fixture(b"x\n");
+        std::fs::remove_file(&x.f).unwrap();
+        let t0 = Instant::now();
+        let mut tab = TabModel::recovered_missing(&x.f, "kept\n".into(), t0);
+        assert_eq!((tab.state, tab.text.as_str(), tab.note()), (TabState::Deleted, "kept\n", Some("Deleted")));
+        assert!(tab.is_dirty() && tab.editable());
+        // never autosaved, and the watcher keeps it Deleted
+        assert!(!tab.due(t0 + Duration::from_secs(60)));
+        assert_eq!(tab.external(None, &LocalFs), Action::MarkDeleted);
+        assert_eq!(tab.state, TabState::Deleted);
+        assert!(!Path::new(&x.f).exists());
+        // closing again keeps it in the store
+        tab.stash(&x.rec, &x.loc).unwrap();
+        assert_eq!(x.rec.list(&x.loc), [(x.f.clone(), "kept\n".to_string())]);
+        // Ctrl/Super+S recreates the file
+        assert!(tab.save(&LocalFs, &x.rec, &x.loc).unwrap());
+        assert_eq!(disk(&x.f), b"kept\n");
+        assert!(x.rec.list(&x.loc).is_empty());
+        assert_eq!(tab.state, TabState::Normal);
+
+        // a file that turned up there meanwhile is never overwritten
+        let y = fixture(b"someone else's\n");
+        let mut tab = TabModel::recovered_missing(&y.f, "kept\n".into(), t0);
+        assert!(tab.save(&LocalFs, &y.rec, &y.loc).is_err());
+        assert_eq!(tab.state, TabState::Conflict);
+        assert_eq!(tab.note(), Some("Kept from last time —"));
+        assert_eq!(disk(&y.f), b"someone else's\n");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 mod paths;
-pub use paths::{Op, check_name, join, moved, parent_of, sync_plan, under, visible};
+pub use paths::{Op, check_name, join, moved, parent_of, sync_plan, under, unsaved_under, visible};
 
 // ---- the widget ----
 
@@ -27,6 +27,8 @@ struct Node {
     children: RefCell<Option<gio::ListStore>>,
     loaded: Cell<bool>,
     row: RefCell<glib::WeakRef<gtk::TreeListRow>>,
+    /// Open in the tree, as last told by its row (rows themselves come and go).
+    expanded: Cell<bool>,
 }
 
 fn node_of(obj: &glib::Object) -> Option<Rc<Node>> {
@@ -215,8 +217,7 @@ impl FileTree {
                 self.inner.dirs.borrow_mut().remove(&path);
                 continue;
             };
-            let open = node.row.borrow().upgrade().is_some_and(|r| r.is_expanded());
-            if open {
+            if node.expanded.get() {
                 self.load(&node);
             } else {
                 node.loaded.set(false);
@@ -287,6 +288,7 @@ impl FileTree {
                         children: RefCell::new(None),
                         loaded: Cell::new(false),
                         row: RefCell::new(glib::WeakRef::new()),
+                        expanded: Cell::new(false),
                     });
                     store.insert(i as u32, &glib::BoxedAnyObject::new(node));
                 }
@@ -328,22 +330,24 @@ impl FileTree {
         Ok(path)
     }
 
-    /// Rename a file or folder. Open tabs with nothing unsaved follow it; a
-    /// tab with unsaved text stays on the old name, shown as deleted.
+    /// Rename a file or folder; open tabs follow it. Refused while an open
+    /// file it covers has unsaved text ("Save app.js first").
     pub fn rename(&self, path: &str, name: &str) -> Result<String, String> {
         let dir = parent_of(path).to_string();
         if check_name(name)? == path.rsplit('/').next().unwrap_or("") {
             return Ok(path.to_string());
         }
-        let to = self.free_path(&dir, name)?;
         let tabs = &self.inner.tabs;
         tabs.flush();
+        let unsaved: Vec<String> = tabs.paths().into_iter().filter(|p| tabs.is_unsaved(p)).collect();
+        if let Some(p) = unsaved_under(&unsaved, path) {
+            return Err(format!("Save {} first", p.rsplit('/').next().unwrap_or(p)));
+        }
+        let to = self.free_path(&dir, name)?;
         self.inner.fs.rename(path, &to).map_err(|e| fail("Couldn't rename it", e))?;
         for p in tabs.paths() {
             let Some(np) = moved(&p, path, &to) else { continue };
-            if tabs.is_unsaved(&p) {
-                tabs.external(&p, None);
-            } else if tabs.close(&p)
+            if tabs.close(&p)
                 && let Err(e) = tabs.open(&np)
             {
                 eprintln!("safyre-code: opening {np}: {e:#}");
@@ -446,13 +450,18 @@ impl FileTree {
                 node.row.borrow().set(Some(&row));
                 let (me, n) = (me.clone(), Rc::downgrade(&node));
                 row.connect_expanded_notify(move |r| {
-                    if let (Some(inner), Some(n)) = (me.upgrade(), n.upgrade())
-                        && r.is_expanded()
-                        && !n.loaded.get()
-                    {
+                    let (Some(inner), Some(n)) = (me.upgrade(), n.upgrade()) else { return };
+                    n.expanded.set(r.is_expanded());
+                    if r.is_expanded() && !n.loaded.get() {
                         FileTree { inner }.load(&n);
                     }
                 });
+            }
+            if node.is_dir && row.is_expanded() {
+                node.expanded.set(true);
+                if !node.loaded.get() {
+                    load_weak(&me, &node);
+                }
             }
         });
         factory.connect_unbind(|_, item| {
@@ -587,6 +596,12 @@ impl FileTree {
                 self.inner.name_error.set_text(&msg);
             }
         }
+    }
+}
+
+fn load_weak(me: &Weak<Inner>, node: &Rc<Node>) {
+    if let Some(inner) = me.upgrade() {
+        FileTree { inner }.load(node);
     }
 }
 

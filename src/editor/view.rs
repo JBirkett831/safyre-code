@@ -141,7 +141,14 @@ impl EditorTabs {
     /// Reopen a file with text from the recovery store (project reopened after
     /// a crash or a lost connection). Differs from disk → the conflict bar.
     /// An open tab with edits of its own is left alone (the copy stays stored).
+    /// A file that no longer exists comes back as a "Deleted" tab holding the
+    /// text (saving recreates it).
     pub fn open_recovered(&self, path: &str, text: String) -> anyhow::Result<()> {
+        if self.tab(path).is_none() && self.inner.fs.stamp(path)?.is_none() {
+            let tab = self.add(TabModel::recovered_missing(path, text, Instant::now()));
+            self.show(&tab);
+            return Ok(());
+        }
         self.open(path)?;
         let tab = self.tab(path).expect("just opened");
         tab.sync();

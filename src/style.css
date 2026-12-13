@@ -53,3 +53,9 @@ window.safyre-code.dark popover label { color: #eee; }
 window.safyre-code.dark popover entry { background: rgba(255, 255, 255, 0.08); color: #eee; }
 window.safyre-code.dark .files expander { color: #ccc; }
 window.safyre-code.dark notebook.editor-tabs > header tab { border-color: transparent; box-shadow: none; }
+window.safyre-code.dark button.bead { background: rgba(255, 255, 255, 0.08); color: #eee; border-color: rgba(255, 255, 255, 0.15); box-shadow: none; }
+window.safyre-code.dark button.bead:hover { background: rgba(255, 255, 255, 0.14); }
+window.safyre-code.dark button.bead.destructive-action { background: rgba(224, 80, 70, 0.35); }
+window.safyre-code.dark checkbutton check { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.3); color: #eee; }
+window.safyre-code.dark checkbutton check:checked { background: #e0a63a; border-color: #e0a63a; color: #1e1e20; }
+window.safyre-code.dark checkbutton label { color: #eee; }

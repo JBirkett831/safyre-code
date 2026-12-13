@@ -135,8 +135,10 @@ impl ProjectWindow {
         OPEN.with(|o| o.borrow().iter().find(|w| w.inner.loc == *loc).cloned())
     }
 
-    /// Open a project's drop (or return the one already open: call `present`).
-    /// Restores its pane sizes and tabs, then offers recovered edits.
+    /// Open a project's drop. Restores its pane sizes and tabs, then offers
+    /// recovered edits. Callers should try [`ProjectWindow::find`] first: for a
+    /// project that is already open this returns that window as it is (`fs`
+    /// and `shared` are then ignored) and the caller should `present` it.
     pub fn open(app: &gtk::Application, project: &Project, fs: Rc<dyn ProjectFs>, shared: Shared) -> ProjectWindow {
         if let Some(w) = ProjectWindow::find(&project.location) {
             return w;
@@ -371,6 +373,8 @@ impl ProjectWindow {
         match keys::route(in_terminal, key, mods) {
             Some(Shortcut::ToggleFiles) => self.toggle(Pane::Files),
             Some(Shortcut::ToggleTerminal) => self.toggle(Pane::Terminal),
+            // no Claude here: the key isn't ours
+            Some(Shortcut::ToggleClaude) if !self.inner.claude.get() => return false,
             Some(Shortcut::ToggleClaude) => self.toggle(Pane::Claude),
             // file jump and project search arrive with search
             Some(Shortcut::FileJump | Shortcut::ProjectSearch) | None => return false,

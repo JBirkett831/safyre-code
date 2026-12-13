@@ -46,6 +46,12 @@ pub fn moved(path: &str, from: &str, to: &str) -> Option<String> {
     under(path, from).then(|| format!("{to}{}", &path[from.trim_end_matches('/').len()..]))
 }
 
+/// The first of `unsaved` (open files with unsaved text) that renaming
+/// `from` would move: the rename waits until it is saved.
+pub fn unsaved_under<'a>(unsaved: &'a [String], from: &str) -> Option<&'a str> {
+    unsaved.iter().map(String::as_str).find(|p| under(p, from))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Op {
     Remove(usize),
@@ -121,6 +127,17 @@ mod tests {
         assert_eq!(moved("/p/src/x.rs", "/p/src", "/p/lib").as_deref(), Some("/p/lib/x.rs"));
         assert_eq!(moved("/p/src", "/p/src", "/p/lib").as_deref(), Some("/p/lib"));
         assert_eq!(moved("/p/srcx/y", "/p/src", "/p/lib"), None);
+    }
+
+    #[test]
+    fn rename_waits_for_unsaved_files() {
+        let unsaved = vec!["/p/notes.md".to_string(), "/p/src/app.js".to_string()];
+        assert_eq!(unsaved_under(&unsaved, "/p/src"), Some("/p/src/app.js"));
+        assert_eq!(unsaved_under(&unsaved, "/p/src/app.js"), Some("/p/src/app.js"));
+        assert_eq!(unsaved_under(&unsaved, "/p/notes.md"), Some("/p/notes.md"));
+        assert_eq!(unsaved_under(&unsaved, "/p/sr"), None);
+        assert_eq!(unsaved_under(&unsaved, "/p/lib"), None);
+        assert_eq!(unsaved_under(&[], "/p"), None);
     }
 
     fn apply(old: &[&str], new: &[&str]) -> Vec<String> {
