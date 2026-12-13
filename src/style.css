@@ -1,10 +1,9 @@
-/* Safyre colours as SafNet's data/newtab.css: light #f8f8f6, dark #1e1e20. */
-window {
+/* Safyre colours as SafNet's data/newtab.css: light #f8f8f6, dark #1e1e20.
+   The `dark` class is toggled by style.rs from the system setting. */
+window.safyre-code {
   font-family: "Inter", sans-serif;
   background: #f8f8f6;
   color: #333;
 }
-window .start-title { font-size: 28px; font-weight: 600; }
-@media (prefers-color-scheme: dark) {
-  window { background: #1e1e20; color: #eee; }
-}
+window.safyre-code.dark { background: #1e1e20; color: #eee; }
+window.safyre-code .start-title { font-size: 28px; font-weight: 600; }

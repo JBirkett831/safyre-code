@@ -20,7 +20,7 @@ pub fn run() -> glib::ExitCode {
     // Single instance: a second launch sends `activate` to the first process,
     // which presents the existing start window instead of opening another.
     app.connect_activate(|app| {
-        if let Some(win) = app.active_window().or_else(|| app.windows().into_iter().next()) {
+        if let Some(win) = app.windows().into_iter().next() {
             win.present();
         } else {
             start_window(app).present();
@@ -35,7 +35,7 @@ fn start_window(app: &gtk::Application) -> gtk::ApplicationWindow {
     title.add_css_class("start-title");
     title.set_halign(gtk::Align::Center);
     title.set_valign(gtk::Align::Center);
-    gtk::ApplicationWindow::builder()
+    let win = gtk::ApplicationWindow::builder()
         .application(app)
         .title("Safyre Code")
         .default_width(900)
@@ -43,5 +43,7 @@ fn start_window(app: &gtk::Application) -> gtk::ApplicationWindow {
         // meniscus draws the drop: no title strip.
         .decorated(false)
         .child(&title)
-        .build()
+        .build();
+    crate::style::adopt(&win);
+    win
 }
