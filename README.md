@@ -61,7 +61,7 @@ Needs `gtksourceview5`, `vte291-gtk4`, `webkitgtk6.0`, `openssh-clients` and
 Files are read and written over one shared SSH connection per server, so after
 the first sign-in nothing asks again. Saves are safe (written to a temporary
 file, then swapped in) and keep the file's permissions. ▶ Run and the server's
-Claude run inside `tmux` on the server, in sessions named `safyre-run-<id>` and
+AI run inside `tmux` on the server, in sessions named `safyre-run-<id>` and
 `safyre-ai-<id>`, so they keep going when you close the project window; open
 the project again and they are still there with their output. Stop ends the Run
 session. A file you can't write shows as read-only.

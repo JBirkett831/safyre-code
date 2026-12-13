@@ -85,11 +85,13 @@ pub fn choice_name(c: &AiChoice) -> String {
     }
 }
 
-/// The install command for a choice: only a tool picked from the list has one.
+/// The install command for a choice: a tool from the list (and Ollama, for an
+/// Ollama model) has one; a typed command doesn't.
 pub fn install_for(c: &AiChoice) -> Option<&'static str> {
     match c {
         AiChoice::Tool(id) => tool(id).and_then(|t| t.install),
-        _ => None,
+        AiChoice::Ollama { .. } => tool("ollama").and_then(|t| t.install),
+        AiChoice::Other { .. } => None,
     }
 }
 
@@ -119,11 +121,19 @@ fn line(c: &AiChoice) -> String {
 /// bar in this session; the tool's line is one quoted word for tmux) over the
 /// shared connection (`conn`; made for the host when None).
 pub fn argv(choice: &AiChoice, loc: &Location, conn: Option<&Conn>) -> Vec<String> {
+    argv_in(choice, loc, conn, &local_dirs())
+}
+
+/// [`argv`] with the folders to look in here given (tests pass their own).
+pub fn argv_in(choice: &AiChoice, loc: &Location, conn: Option<&Conn>, dirs: &[PathBuf]) -> Vec<String> {
     match loc {
         Location::Local(_) => match choice {
-            AiChoice::Tool(id) => vec![tool(id).map_or(id.as_str(), |t| t.bin).to_string()],
-            AiChoice::Ollama { model } => vec!["ollama".into(), "run".into(), model.clone()],
-            AiChoice::Other { command } => vec!["sh".into(), "-c".into(), command.clone()],
+            AiChoice::Tool(id) => vec![local_program(tool(id).map_or(id.as_str(), |t| t.bin), dirs)],
+            AiChoice::Ollama { model } => vec![local_program("ollama", dirs), "run".into(), model.clone()],
+            // a shell with the installers' folder on PATH
+            AiChoice::Other { command } => {
+                vec!["sh".into(), "-c".into(), format!("PATH=\"$PATH:$HOME/.local/bin\"; export PATH; {command}")]
+            }
         },
         Location::Remote { host, path } => {
             // `\;` reaches tmux as `;` (its command separator), not the shell
@@ -203,19 +213,37 @@ pub fn parse_check(out: &str) -> Found {
     }
 }
 
+/// Where tools are looked for here: PATH, then ~/.local/bin (the official
+/// installers' folder, which the app's own PATH may lack).
+pub fn dirs_from(path: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(h) = home {
+        dirs.push(PathBuf::from(h).join(".local/bin"));
+    }
+    dirs
+}
+
+fn local_dirs() -> Vec<PathBuf> {
+    dirs_from(std::env::var_os("PATH"), std::env::var_os("HOME"))
+}
+
+/// The full path of `bin` in the first of `dirs` that has it as a program.
+pub fn find_in(bin: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.iter().map(|d| d.join(bin)).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+}
+
+/// What to start for `bin` here: its full path when found (so a tool only in
+/// ~/.local/bin starts even if the app's PATH lacks it), else the bare name.
+pub fn local_program(bin: &str, dirs: &[PathBuf]) -> String {
+    find_in(bin, dirs).map_or_else(|| bin.to_string(), |p| p.to_string_lossy().into_owned())
+}
+
 /// Which of [`TOOLS`] are on this machine's PATH (or ~/.local/bin), without
 /// running anything: decides at once whether a local project has an AI panel.
 pub fn local_tools() -> Vec<&'static str> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    if let Some(h) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(h).join(".local/bin"));
-    }
-    TOOLS
-        .iter()
-        .filter(|t| dirs.iter().any(|d| std::fs::metadata(d.join(t.bin)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)))
-        .map(|t| t.id)
-        .collect()
+    let dirs = local_dirs();
+    TOOLS.iter().filter(|t| find_in(t.bin, &dirs).is_some()).map(|t| t.id).collect()
 }
 
 /// Whether a drop has an AI panel before any server answered: a server
@@ -336,6 +364,9 @@ struct Inner {
     /// When the program started (a very short run isn't re-attached).
     started: Cell<Option<Instant>>,
     ended_quick: Cell<bool>,
+    /// Bumped by every start, reattach and switch: an answer or timer from an
+    /// older one is dropped, so two checks never both start the program.
+    generation: Cell<u64>,
     /// Switching tools: start the new one once the old one has ended.
     switching: Cell<bool>,
     /// The owner picked a tool: remember it.
@@ -437,6 +468,7 @@ impl AiPanel {
                 started: Cell::new(None),
                 ended_quick: Cell::new(false),
                 switching: Cell::new(false),
+                generation: Cell::new(0),
                 on_choice: Box::new(on_choice),
                 on_none: Box::new(on_none),
             }),
@@ -489,6 +521,9 @@ impl AiPanel {
         if i.closed.get() {
             return;
         }
+        let g = i.generation.get() + 1;
+        i.generation.set(g);
+        i.ended_quick.set(false);
         self.set_mode(Mode::Checking);
         let host = i.loc.host().map(str::to_string);
         let conn = host.as_ref().map(|h| i.conn.clone().unwrap_or_else(|| Conn::new(h)));
@@ -502,7 +537,7 @@ impl AiPanel {
             move |r| {
                 let Some(inner) = me.upgrade() else { return };
                 let p = AiPanel { inner };
-                if p.inner.closed.get() {
+                if p.inner.closed.get() || p.inner.generation.get() != g {
                     return;
                 }
                 match r {
@@ -622,7 +657,12 @@ impl AiPanel {
         match (self.mode(), i.loc.host()) {
             (Mode::Offer(Need::Tool), _) => {
                 let shown = i.shown.borrow().clone();
-                let (Some(AiChoice::Tool(id)), Some(parent)) = (shown, i.root.root().and_downcast::<gtk::Window>()) else { return };
+                let id = match shown {
+                    Some(AiChoice::Tool(id)) => id,
+                    Some(AiChoice::Ollama { .. }) => "ollama".to_string(),
+                    _ => return,
+                };
+                let Some(parent) = i.root.root().and_downcast::<gtk::Window>() else { return };
                 let Some(t) = tool(&id) else { return };
                 let Some(install) = t.install else { return };
                 let place = if loc.host().is_some() { "on this server" } else { "on this computer" };
@@ -674,6 +714,8 @@ impl AiPanel {
         if i.closed.get() {
             return;
         }
+        // a check or reattach still in flight is stale now
+        i.generation.set(i.generation.get() + 1);
         *i.choice.borrow_mut() = Some(c.clone());
         *i.shown.borrow_mut() = Some(c.clone());
         (i.on_choice)(c);
@@ -714,6 +756,7 @@ impl AiPanel {
             return;
         }
         i.term.reset(true, true);
+        i.ended_quick.set(false);
         i.started.set(Some(Instant::now()));
         self.set_mode(mode);
         let me = Rc::downgrade(&self.inner);
@@ -721,7 +764,10 @@ impl AiPanel {
             let Some(inner) = me.upgrade() else { return };
             match r {
                 Ok(pid) => inner.running.set(Some(pid)),
-                Err(_) => AiPanel { inner }.set_mode(Mode::Stopped),
+                Err(_) => {
+                    inner.ended_quick.set(false);
+                    AiPanel { inner }.set_mode(Mode::Stopped);
+                }
             }
         });
     }
@@ -755,6 +801,8 @@ impl AiPanel {
     fn reattach(&self) {
         let i = &self.inner;
         let Some(host) = i.loc.host().map(str::to_string) else { return };
+        let g = i.generation.get() + 1;
+        i.generation.set(g);
         self.set_mode(Mode::Reconnecting);
         let conn = i.conn.clone().unwrap_or_else(|| Conn::new(&host));
         let script = session_check_script(&i.loc);
@@ -764,7 +812,7 @@ impl AiPanel {
             move |r| {
                 let Some(inner) = me.upgrade() else { return };
                 let p = AiPanel { inner };
-                if p.inner.closed.get() {
+                if p.inner.closed.get() || p.inner.generation.get() != g {
                     return;
                 }
                 let shown = p.inner.shown.borrow().clone();
@@ -800,9 +848,11 @@ impl AiPanel {
         self.set_mode(Mode::Reconnecting);
         let me = Rc::downgrade(&self.inner);
         let wait = crate::watch::backoff(n);
+        let g = i.generation.get();
         glib::timeout_add_local_once(wait, move || {
             if let Some(inner) = me.upgrade()
                 && !inner.closed.get()
+                && inner.generation.get() == g
             {
                 again(&AiPanel { inner });
             }
@@ -857,7 +907,10 @@ impl AiPanel {
             Mode::Idle | Mode::Checking => ("offer", "Starting the AI…".into(), None, None),
             Mode::Running | Mode::Installing => ("term", String::new(), None, None),
             Mode::Offer(Need::Tool) => {
-                let install = shown.as_ref().and_then(install_for).map(|_| format!("Install {name}"));
+                let install = shown.as_ref().and_then(install_for).map(|_| match shown.as_ref() {
+                    Some(AiChoice::Ollama { .. }) => "Install Ollama".to_string(),
+                    _ => format!("Install {name}"),
+                });
                 ("offer", missing_text(&name, server), install, None)
             }
             Mode::Offer(Need::Tmux) => (
@@ -931,14 +984,14 @@ mod tests {
     #[test]
     fn ollama_argv_uses_model() {
         let c = AiChoice::Ollama { model: "llama3:8b".into() };
-        assert_eq!(argv(&c, &Location::Local("/p".into()), None), ["ollama", "run", "llama3:8b"]);
+        assert_eq!(argv_in(&c, &Location::Local("/p".into()), None, &[]), ["ollama", "run", "llama3:8b"]);
         let (conn, loc) = server();
         let cmd = argv(&c, &loc, Some(&conn)).pop().unwrap();
         let want = format!("tmux new -A -s safyre-ai-{} {} \\; set-option status off", loc.id(), sh("ollama run 'llama3:8b'"));
         assert!(cmd.ends_with(&want), "{cmd}");
         // a model name can't run anything
         let evil = AiChoice::Ollama { model: "x; rm -rf ~".into() };
-        assert_eq!(argv(&evil, &Location::Local("/p".into()), None), ["ollama", "run", "x; rm -rf ~"]);
+        assert_eq!(argv_in(&evil, &Location::Local("/p".into()), None, &[]), ["ollama", "run", "x; rm -rf ~"]);
     }
 
     #[test]
@@ -983,7 +1036,7 @@ mod tests {
             )
         );
         // local: plain tool name, the folder is the terminal's working folder
-        assert_eq!(argv(&AiChoice::Tool("codex".into()), &Location::Local("/home/x/p q".into()), None), ["codex"]);
+        assert_eq!(argv_in(&AiChoice::Tool("codex".into()), &Location::Local("/home/x/p q".into()), None, &[]), ["codex"]);
     }
 
     #[test]
@@ -1011,7 +1064,9 @@ mod tests {
         assert!(text.lines().any(|l| l == format!("5={command}")), "{text}");
         assert!(text.lines().any(|l| l == "6=;"), "{text}");
         // here: the command goes to a shell as one word
-        assert_eq!(argv(&c, &Location::Local("/p".into()), None), ["sh", "-c", command]);
+        let local = argv(&c, &Location::Local("/p".into()), None);
+        assert_eq!(local[..2], ["sh", "-c"]);
+        assert!(local[2].ends_with(&format!("; {command}")), "{local:?}");
     }
 
     #[test]
@@ -1031,8 +1086,30 @@ mod tests {
         // Install only where a verified command exists
         assert_eq!(install_for(&AiChoice::Tool("claude".into())), Some("curl -fsSL https://claude.ai/install.sh | bash"));
         assert!(TOOLS.iter().all(|t| t.install.is_some()));
-        assert_eq!(install_for(&AiChoice::Ollama { model: "m".into() }), None);
+        // a missing Ollama choice offers Ollama's own installer
+        assert_eq!(install_for(&AiChoice::Ollama { model: "m".into() }), Some(INSTALL_OLLAMA));
         assert_eq!(install_for(&AiChoice::Other { command: "x".into() }), None);
+    }
+
+    #[test]
+    fn local_tool_only_in_local_bin_still_starts() {
+        // a tool only in ~/.local/bin (not on the app's PATH) is found AND started by its full path
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        exe(&home.join(".local/bin"), "codex", "");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let dirs = dirs_from(Some(empty.clone().into_os_string()), Some(home.clone().into_os_string()));
+        assert_eq!(dirs, [empty, home.join(".local/bin")]);
+        let full = home.join(".local/bin/codex").to_string_lossy().into_owned();
+        assert_eq!(argv_in(&AiChoice::Tool("codex".into()), &Location::Local("/p".into()), None, &dirs), std::slice::from_ref(&full));
+        assert_eq!(local_program("codex", &dirs), full);
+        // not installed anywhere: the bare name (the panel says it isn't there before this matters)
+        assert_eq!(local_program("gemini", &dirs), "gemini");
+        // a file that isn't a program doesn't count
+        std::fs::write(home.join(".local/bin/aider"), "x").unwrap();
+        assert!(find_in("aider", &dirs).is_none());
     }
 
     #[test]
