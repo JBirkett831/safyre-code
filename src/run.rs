@@ -23,6 +23,8 @@ use vte4::prelude::*;
 const KILL_AFTER: Duration = Duration::from_secs(3);
 /// Run's output is read for an address this long after it changes.
 const SCAN_AFTER: Duration = Duration::from_millis(150);
+/// A server Run's old "It has stopped" screen is ignored this long after a restart.
+const SETTLE: Duration = Duration::from_millis(1500);
 
 /// A command for ▶ Run from the project's top-level `files` and its
 /// `package.json`: `npm run dev`, `npm start`, `python3 bot.py`,
@@ -51,19 +53,44 @@ pub fn session(loc: &Location) -> String {
     format!("safyre-run-{}", loc.id())
 }
 
-/// The Run tab on a server: `ssh -t host 'tmux new -A -s safyre-run-<id> -c
-/// <dir> <cmd> \; set-option status off \; set-option -w remain-on-exit on'`.
-/// Attaches when the session is already there. No status bar; a program
-/// that ends leaves its last output on screen.
+/// The Run tab on a server: `ssh -t host 'cd <dir> && tmux new -A -s
+/// safyre-run-<id> <wrapped cmd> \; set-option status off \; set-option -w
+/// remain-on-exit on \; set-option -p remain-on-exit-format ""'`. Attaches
+/// when the session is already there. No status bar; a program that ends
+/// leaves its output on screen with a plain "It has stopped" line. The folder
+/// is entered with `cd`, never `-c`: tmux expands `-c` as a format, so a
+/// folder named `a#(cmd)` would run `cmd`. The empty note (last: a tmux
+/// older than 3.3 may refuse it) stops tmux 3.8 hiding the output.
 pub fn server_argv(conn: &Conn, loc: &Location, cmd: &str) -> Vec<String> {
     // `\;` reaches tmux as `;` (its command separator), not the shell
     let line = format!(
-        "tmux new -A -s {} -c {} {} \\; set-option status off \\; set-option -w remain-on-exit on",
-        session(loc),
+        "cd {} && tmux new -A -s {} {} \\; set-option status off \\; set-option -w remain-on-exit on \\; set-option -p remain-on-exit-format ''",
         sh(dir(loc)),
-        sh(cmd)
+        session(loc),
+        sh(&wrapped(cmd))
     );
     conn.interactive_argv(Some(&line))
+}
+
+/// How the stopped line starts (the exit code follows).
+pub const STOPPED: &str = "It has stopped (exit ";
+
+/// The server command wrapped so its end says so in plain words.
+/// It runs in a subshell, so the command's own `exit` (or a trailing
+/// comment) can't skip the line.
+pub fn wrapped(cmd: &str) -> String {
+    format!("(\n{cmd}\n); s=$?; printf '\\n\\033[2m{STOPPED}%s). Press ▶ Run to start it again.\\033[0m\\n\\n' \"$s\"")
+}
+
+/// The Run tab's screen shows its program ended.
+/// (Its last line is the stopped line, or tmux's own note from a server
+/// whose tmux ignores the empty note.)
+pub fn ended(screen: &str) -> bool {
+    screen
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .is_some_and(|l| l.contains(STOPPED) || l.starts_with("Pane is dead ("))
 }
 
 fn dir(loc: &Location) -> &str {
@@ -78,9 +105,10 @@ fn target(loc: &Location, pane: bool) -> String {
     sh(&format!("={}{}", session(loc), if pane { ":" } else { "" }))
 }
 
-/// Start the server session's command again (in the same session).
+/// Start the server session's command again (in the same session; the
+/// pane keeps its folder — no `-c`, see [`server_argv`]).
 pub fn restart_script(loc: &Location, cmd: &str) -> String {
-    format!("tmux respawn-pane -k -c {} -t {} {}", sh(dir(loc)), target(loc, true), sh(cmd))
+    format!("tmux respawn-pane -k -t {} {}", target(loc, true), sh(&wrapped(cmd)))
 }
 
 /// End the server session (and what runs in it).
@@ -173,6 +201,8 @@ struct Inner {
     /// The Run tab's output was read up to this row.
     scanned: Cell<std::ffi::c_long>,
     scan_soon: Cell<bool>,
+    /// When the program last (re)started: its old screen may still show.
+    started: Cell<Option<std::time::Instant>>,
     /// Server checks that failed in a row (spaces the next try).
     failures: Cell<u32>,
 }
@@ -225,6 +255,7 @@ impl Run {
                 url: RefCell::new(None),
                 scanned: Cell::new(0),
                 scan_soon: Cell::new(false),
+                started: Cell::new(None),
                 failures: Cell::new(0),
             }),
         };
@@ -278,6 +309,8 @@ impl Run {
         };
         match self.state() {
             State::Idle => self.start(&cmd),
+            // a server Run whose tab was closed: show it again, don't restart
+            State::Running if i.conn.is_some() && i.pid.get().is_none() => self.attach(State::Running),
             State::Running => self.restart(&cmd),
             // busy: one thing at a time
             State::Checking | State::Installing | State::Reconnecting => {}
@@ -322,7 +355,7 @@ impl Run {
                             // an attached Run tab ends by itself (and says Idle then)
                             Ok(_) if run.inner.pid.get().is_none() => run.set_state(State::Idle),
                             Ok(_) => {}
-                            Err(e) => run.unreachable(&e.to_string()),
+                            Err(e) => run.unreachable(&e),
                         }
                     },
                 );
@@ -458,7 +491,10 @@ impl Run {
                 let check = parse_check(&String::from_utf8_lossy(&check.stdout));
                 // an existing session runs the command again in place
                 if check.tmux && check.session != Session::Gone {
-                    conn.run(&restart, None)?;
+                    let out = conn.run(&restart, None)?;
+                    if !out.status.success() {
+                        return Err(crate::ssh::SshError::Remote(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+                    }
                 }
                 Ok(check)
             },
@@ -471,7 +507,7 @@ impl Run {
                 match r {
                     Err(e) => {
                         run.set_state(was);
-                        run.unreachable(&e.to_string());
+                        run.unreachable(&e);
                     }
                     Ok(c) => run.checked(c),
                 }
@@ -529,7 +565,10 @@ impl Run {
             let Some(inner) = me.upgrade() else { return };
             let run = Run { inner };
             match r {
-                Ok(pid) => run.inner.pid.set(Some(pid)),
+                Ok(pid) => {
+                    run.inner.pid.set(Some(pid));
+                    run.set_state(run.state());
+                }
                 Err(_) => {
                     if let Some(t) = run.terminal() {
                         t.feed(b"Couldn't start this.\r\n");
@@ -603,11 +642,7 @@ impl Run {
         if i.closed.get() {
             return;
         }
-        let feed = |text: &str| {
-            if let Some(t) = self.terminal() {
-                t.feed(format!("\r\n\x1b[2m{text}\x1b[0m\r\n").as_bytes());
-            }
-        };
+        let feed = |text: &str| self.feed(text);
         match (i.conn.is_some(), self.state()) {
             (false, _) if i.again.take() => match self.command() {
                 Some(cmd) => self.start(&cmd),
@@ -663,7 +698,13 @@ impl Run {
                             run.inner.failures.set(0);
                             run.follow(parse_check(&String::from_utf8_lossy(&out.stdout)).session);
                         }
-                        Err(_) => run.reconnect(),
+                        Err(crate::ssh::SshError::Down) => run.reconnect(),
+                        // signing in again is the window's business ("Sign in…")
+                        Err(e) => {
+                            eprintln!("safyre-code: ▶ Run reconnecting: {e}");
+                            run.feed("Not connected to the server. Your program keeps running there; press ▶ Run once you're signed in again.");
+                            run.set_state(State::Idle);
+                        }
                     }
                 },
             );
@@ -691,10 +732,21 @@ impl Run {
         );
     }
 
-    fn unreachable(&self, why: &str) {
+    fn unreachable(&self, e: &crate::ssh::SshError) {
         let Some(parent) = self.inner.button.root().and_downcast::<gtk::Window>() else { return };
-        eprintln!("safyre-code: ▶ Run on the server: {why}");
-        dialog::ask(&parent, "Couldn't reach the server", "▶ Run needs the server. Try again once it answers.", &["OK"], false, |_| {});
+        eprintln!("safyre-code: ▶ Run on the server: {e}");
+        let (message, detail) = match e {
+            crate::ssh::SshError::Remote(_) => ("Couldn't start it on the server", "Something on the server stopped ▶ Run. Try again in a moment."),
+            _ => ("Couldn't reach the server", "▶ Run needs the server. Try again once it answers."),
+        };
+        dialog::ask(&parent, message, detail, &["OK"], false, |_| {});
+    }
+
+    /// A dim line in the Run tab.
+    fn feed(&self, text: &str) {
+        if let Some(t) = self.terminal() {
+            t.feed(format!("\r\n\x1b[2m{text}\x1b[0m\r\n").as_bytes());
+        }
     }
 
     /// Hang up what runs in the Run tab. A local program that ignores it
@@ -707,7 +759,10 @@ impl Run {
         if self.inner.conn.is_some() {
             return;
         }
+        // the app waits for this even if its last drop just closed
+        let hold = gtk::gio::Application::default().map(|a| a.hold());
         glib::timeout_add_local_once(KILL_AFTER, move || {
+            let _hold = hold;
             // still there: it ignored the hang-up
             if let Some(p) = rustix::process::Pid::from_raw(pid)
                 && rustix::process::test_kill_process_group(p).is_ok()
@@ -728,6 +783,21 @@ impl Run {
             i.url.replace(Some(u));
         }
         i.scanned.set(row);
+        // a server program that ended leaves its pane (and our line) behind
+        if i.conn.is_some() && self.state() == State::Running {
+            let settled = i.started.get().is_none_or(|at| at.elapsed() >= SETTLE);
+            if !settled {
+                // look again once tmux has redrawn the restarted pane
+                let me = Rc::downgrade(&self.inner);
+                glib::timeout_add_local_once(SETTLE, move || {
+                    if let Some(inner) = me.upgrade() {
+                        Run { inner }.scan();
+                    }
+                });
+            } else if t.text_format(vte4::Format::Text).is_some_and(|s| ended(&s)) {
+                self.set_state(State::Idle);
+            }
+        }
     }
 
     fn show(&self) {
@@ -741,6 +811,9 @@ impl Run {
 
     fn set_state(&self, s: State) {
         let i = &self.inner;
+        if s == State::Running && i.state.get() != State::Running {
+            i.started.set(Some(std::time::Instant::now()));
+        }
         i.state.set(s);
         let (label, tip) = match s {
             State::Idle => ("▶ Run", "Run this project. Right-click for more."),
@@ -756,8 +829,9 @@ impl Run {
         } else {
             i.button.remove_css_class("running");
         }
-        // (a server session can be stopped with no Run tab attached)
-        i.stop_item.set_sensitive(i.pid.get().is_some() || matches!(s, State::Running | State::Reconnecting));
+        // a server session can be stopped with no Run tab attached, or after
+        // its program ended (stopping one that is gone does no harm)
+        i.stop_item.set_sensitive(i.pid.get().is_some() || i.conn.is_some());
     }
 }
 
@@ -808,35 +882,63 @@ mod tests {
         let id = loc.id();
         assert_eq!(session(&loc), format!("safyre-run-{id}"));
         let cmd = r#"python3 bot.py --name "x" $HOME"#;
+        let w = sh(&wrapped(cmd));
+        // no `-c <dir>`: tmux would expand `#(…)` / `#{…}` in it as a format
         let want = format!(
-            r#"tmux new -A -s safyre-run-{id} -c '/srv/my bot'\''s' 'python3 bot.py --name "x" $HOME' \; set-option status off \; set-option -w remain-on-exit on"#
+            r#"cd '/srv/my bot'\''s' && tmux new -A -s safyre-run-{id} {w} \; set-option status off \; set-option -w remain-on-exit on \; set-option -p remain-on-exit-format ''"#
         );
         assert_eq!(server_argv(&conn, &loc, cmd), conn.interactive_argv(Some(&want)));
-        assert_eq!(
-            restart_script(&loc, cmd),
-            format!(r#"tmux respawn-pane -k -c '/srv/my bot'\''s' -t '=safyre-run-{id}:' 'python3 bot.py --name "x" $HOME'"#)
-        );
+        assert_eq!(restart_script(&loc, cmd), format!("tmux respawn-pane -k -t '=safyre-run-{id}:' {w}"));
         assert_eq!(stop_script(&loc), format!("tmux kill-session -t '=safyre-run-{id}'"));
-        // the server shell hands tmux the folder and the command as single words
+        // the server shell lands in the folder and hands tmux the command as one
+        // word, for hostile folder names too (a stand-in tmux shows where it ran)
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("tmux"), "#!/bin/sh\nfor a; do printf '[%s]' \"$a\"; done\n").unwrap();
+        std::fs::write(bin.join("tmux"), "#!/bin/sh\npwd -P\nfor a; do printf '[%s]' \"$a\"; done\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("tmux"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let remote = server_argv(&conn, &loc, cmd).pop().unwrap();
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&remote)
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            format!(
-                r#"[new][-A][-s][safyre-run-{id}][-c][/srv/my bot's][python3 bot.py --name "x" $HOME][;][set-option][status][off][;][set-option][-w][remain-on-exit][on]"#
-            )
-        );
+        for name in ["a#(touch PWNED)b", "F#{session_name}#S#H", "it's $(x) `y`"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let here = Location::Remote { host: "vps".into(), path: dir.to_string_lossy().into_owned() };
+            let remote = server_argv(&conn, &here, cmd).pop().unwrap();
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&remote)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&out.stdout);
+            let (cwd, args) = out.split_once('\n').unwrap();
+            assert_eq!(cwd, std::fs::canonicalize(&dir).unwrap().to_string_lossy(), "{name}");
+            assert!(!args.contains("[-c]"), "{args}");
+            assert_eq!(
+                args,
+                format!(
+                    "[new][-A][-s][safyre-run-{}][{}][;][set-option][status][off][;][set-option][-w][remain-on-exit][on][;][set-option][-p][remain-on-exit-format][]",
+                    here.id(),
+                    wrapped(cmd)
+                )
+            );
+        }
+        assert!(!tmp.path().join("PWNED").exists());
+    }
+
+    #[test]
+    fn ended_program_says_so() {
+        // the program's own `exit` doesn't skip the line, and its output stays
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(wrapped("echo bot crashed here; exit 3")).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.starts_with("bot crashed here\n"), "{text}");
+        assert!(text.contains(&format!("{STOPPED}3). Press ▶ Run to start it again.")), "{text}");
+        // a trailing comment in the command can't swallow the rest
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(wrapped("true # done")).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("{STOPPED}0)")));
+        assert!(ended(&format!("Serving…\n\n\x1b[2m{STOPPED}1). Press ▶ Run to start it again.\n\n")));
+        assert!(ended("output\nPane is dead (status 3, Sun Dec 13 07:14:56 2026)\n"));
+        assert!(!ended(&format!("{STOPPED}1). Press ▶ Run to start it again.\nrestarted: serving again\n")));
+        assert!(!ended("Serving HTTP on 0.0.0.0 port 8765\n"));
     }
 
     #[test]

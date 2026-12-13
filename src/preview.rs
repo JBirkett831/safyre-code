@@ -55,7 +55,9 @@ pub fn session(loc: &Location) -> String {
 }
 
 /// On the server: serve the project folder on a free port (127.0.0.1 only)
-/// in session `safyre-prev-<id>`, replacing an old one. Prints `port <n>`.
+/// in session `safyre-prev-<id>`, replacing an old one. Prints `port <n>`,
+/// or `no tmux` / `no python` / `not started`. The folder is entered with
+/// `cd`, never tmux's `-c` (which tmux expands as a format: `#(…)` would run).
 pub fn serve_script(loc: &Location) -> String {
     let dir = match loc {
         Location::Remote { path, .. } => path.clone(),
@@ -64,9 +66,10 @@ pub fn serve_script(loc: &Location) -> String {
     let s = session(loc);
     format!(
         "command -v tmux >/dev/null 2>&1 || {{ echo 'no tmux'; exit 0; }}; \
+         cd {dir} || exit 1; \
          tmux kill-session -t {q} 2>/dev/null; \
-         port=$(python3 -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 0)); print(s.getsockname()[1])') || exit 1; \
-         tmux new -d -s {s} -c {dir} \"python3 -m http.server $port --bind 127.0.0.1\" \\; set-option status off && echo \"port $port\"",
+         port=$(python3 -c 'import socket; s = socket.socket(); s.bind((\"127.0.0.1\", 0)); print(s.getsockname()[1])') || {{ echo 'no python'; exit 0; }}; \
+         if tmux new -d -s {s} \"python3 -m http.server $port --bind 127.0.0.1\" \\; set-option status off; then echo \"port $port\"; else echo 'not started'; fi",
         q = sh(&format!("={s}")),
         dir = sh(&dir),
     )
@@ -80,8 +83,10 @@ pub fn unserve_script(loc: &Location) -> String {
 /// What `serve_script` said: the port, or None (and whether tmux is missing).
 pub fn parse_served(out: &str) -> Result<u16, Served> {
     for l in out.lines().map(str::trim) {
-        if l == "no tmux" {
-            return Err(Served::NoHelper);
+        match l {
+            "no tmux" => return Err(Served::NoHelper),
+            "no python" => return Err(Served::NoPython),
+            _ => {}
         }
         if let Some(p) = l.strip_prefix("port ").and_then(|p| p.parse::<u16>().ok()) {
             return Ok(p);
@@ -93,6 +98,7 @@ pub fn parse_served(out: &str) -> Result<u16, Served> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Served {
     NoHelper,
+    NoPython,
     Failed,
 }
 
@@ -162,7 +168,35 @@ pub enum Nav {
     Ignore,
 }
 
+/// A response arriving for `uri`: in the main frame only the preview's own
+/// site (or the page's own about:/data:/blob:) shows; another web site goes
+/// to SafNet, anything else nowhere. Frames from other sites load (R26).
+pub fn respond(base: &str, root: &str, uri: &str, main_frame: bool) -> Nav {
+    let (same, page_own, web) = kinds(base, root, uri);
+    match () {
+        _ if !main_frame || same || page_own => Nav::Load,
+        _ if web => Nav::OpenInBrowser,
+        _ => Nav::Ignore,
+    }
+}
+
+/// A navigation request (before anything loads; WebKit can't tell here
+/// whether it is for the main frame or a frame inside the page).
 pub fn navigate(base: &str, root: &str, uri: &str, new_window: bool, gesture: bool) -> Nav {
+    let (same, page_own, web) = kinds(base, root, uri);
+    match (same || page_own, new_window) {
+        (true, false) => Nav::Load,
+        (true, true) if same => Nav::LoadHere,
+        _ if web && gesture => Nav::OpenInBrowser,
+        // may be a frame inside the page (a video, a map): it loads; if it is
+        // the page itself going elsewhere, its response is stopped (`respond`)
+        _ if web && !new_window => Nav::Load,
+        _ => Nav::Ignore,
+    }
+}
+
+/// (the preview's own site, the page's own about:/data:/blob:, a web address)
+fn kinds(base: &str, root: &str, uri: &str) -> (bool, bool, bool) {
     let lower = uri.to_ascii_lowercase();
     let same = if base.starts_with("file:") {
         lower.starts_with("file:") && uri.starts_with(&file_uri(&format!("{}/", root.trim_end_matches('/'))))
@@ -171,14 +205,7 @@ pub fn navigate(base: &str, root: &str, uri: &str, new_window: bool, gesture: bo
     };
     let page_own = ["about:", "data:", "blob:", "javascript:"].iter().any(|s| lower.starts_with(s));
     let web = lower.starts_with("http://") || lower.starts_with("https://");
-    match (same || page_own, new_window) {
-        (true, false) => Nav::Load,
-        (true, true) if same => Nav::LoadHere,
-        _ if web && gesture => Nav::OpenInBrowser,
-        // a page loading another site by itself (frames, redirects) stays put
-        _ if web && !new_window => Nav::Load,
-        _ => Nav::Ignore,
-    }
+    (same, page_own, web)
 }
 
 /// Open `uri` in SafNet (else the system's browser), on its own.
@@ -344,7 +371,14 @@ impl Preview {
             return;
         }
         i.retries.set(0);
-        i.view.reload_bypass_cache();
+        if self.message().is_some() {
+            // gave up earlier: start again from the site's address
+            let base = i.base.borrow().clone();
+            i.stack.set_visible_child_name("web");
+            i.view.load_uri(&base);
+        } else {
+            i.view.reload_bypass_cache();
+        }
     }
 
     pub fn close(&self) {
@@ -362,17 +396,35 @@ impl Preview {
             }
         });
         let (base, root) = (i.base.clone(), i.root.clone());
+        // sites already handed to SafNet without a click (a page redirecting
+        // in a loop opens one tab, not many)
+        let sent: RefCell<std::collections::HashSet<String>> = RefCell::default();
         i.view.connect_decide_policy(move |view, decision, kind| {
-            let new_window = kind == webkit6::PolicyDecisionType::NewWindowAction;
-            if !new_window && kind != webkit6::PolicyDecisionType::NavigationAction {
-                return false;
-            }
-            let Some(action) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d| d.navigation_action())
-            else {
-                return false;
+            use webkit6::PolicyDecisionType as T;
+            let (uri, nav) = match kind {
+                T::NavigationAction | T::NewWindowAction => {
+                    let Some(action) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d| d.navigation_action())
+                    else {
+                        return false;
+                    };
+                    let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+                    let nav = navigate(&base.borrow(), &root, &uri, kind == T::NewWindowAction, action.is_user_gesture());
+                    (uri, nav)
+                }
+                // only here does WebKit say whether it is the page itself
+                T::Response => {
+                    let Some(r) = decision.downcast_ref::<webkit6::ResponsePolicyDecision>() else { return false };
+                    let uri = r.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
+                    let nav = respond(&base.borrow(), &root, &uri, r.is_main_frame_main_resource());
+                    if nav == Nav::OpenInBrowser && !sent.borrow_mut().insert(uri.clone()) {
+                        decision.ignore();
+                        return true;
+                    }
+                    (uri, nav)
+                }
+                _ => return false,
             };
-            let uri = action.request().and_then(|r| r.uri()).map(|u| u.to_string()).unwrap_or_default();
-            match navigate(&base.borrow(), &root, &uri, new_window, action.is_user_gesture()) {
+            match nav {
                 Nav::Load => return false,
                 Nav::LoadHere => view.load_uri(&uri),
                 Nav::OpenInBrowser => open_in_browser(&uri),
@@ -381,21 +433,32 @@ impl Preview {
             decision.ignore();
             true
         });
-        // a server that is still starting (or restarting after a save): try again
-        let retries = i.retries.clone();
+        // a server that is still starting (or restarting after a save): try
+        // again for a while, then say so in plain words
+        let me = Rc::downgrade(&self.inner);
         i.view.connect_load_failed(move |view, _, uri, e| {
-            let ours = e.kind::<webkit6::PolicyError>().is_some() || e.matches(webkit6::NetworkError::Cancelled);
-            if ours || retries.get() >= RETRIES {
-                return false;
+            // a page we stopped on purpose: no error page, the old one stays
+            if e.kind::<webkit6::PolicyError>().is_some() || e.matches(webkit6::NetworkError::Cancelled) {
+                return true;
             }
-            retries.set(retries.get() + 1);
+            let Some(inner) = me.upgrade() else { return false };
+            // only the preview's own site is tried again (never another one)
+            if respond(&inner.base.borrow(), &inner.root, uri, true) != Nav::Load {
+                return true;
+            }
+            let n = inner.retries.get();
+            if n >= RETRIES {
+                Preview { inner }.say("The site isn't answering. Check the Run tab, then press ⟳ to try again.");
+                return true;
+            }
+            inner.retries.set(n + 1);
             let (v, uri) = (view.downgrade(), uri.to_string());
             glib::timeout_add_local_once(RETRY_EVERY, move || {
                 if let Some(v) = v.upgrade() {
                     v.load_uri(&uri);
                 }
             });
-            false
+            true
         });
         // (close-request, not destroy: GTK only destroys a window nobody holds)
         let me = Rc::downgrade(&self.inner);
@@ -433,6 +496,8 @@ impl Preview {
         let what = if url.is_some() { "your site" } else { "index.html" };
         let cleanup = conn.clone();
         let (loc, loc2) = (i.loc.clone(), i.loc.clone());
+        // the app stays up until this is done (and undone, if the drop closed)
+        let hold = gio::Application::default().map(|a| a.hold());
         background(
             move || -> Result<(u16, u16, bool), String> {
                 // the shared connection must be up for a forward
@@ -444,22 +509,27 @@ impl Preview {
                         match parse_served(&String::from_utf8_lossy(&out.stdout)) {
                             Ok(p) => (p, true),
                             Err(Served::NoHelper) => return Err("helper".into()),
-                            Err(Served::Failed) => return Err("python".into()),
+                            Err(Served::NoPython) => return Err("python".into()),
+                            Err(Served::Failed) => return Err("not started".into()),
                         }
                     }
                 };
-                let local = free_local_port().map_err(|e| e.to_string())?;
-                match conn.forward(local, remote) {
-                    Ok(()) => Ok((local, remote, served)),
-                    Err(e) => {
-                        if served {
-                            let _ = conn.run(&unserve_script(&loc2), None);
-                        }
-                        Err(e.to_string())
+                // the free port can be taken before ssh binds it: one more try
+                let mut last = String::new();
+                for _ in 0..2 {
+                    let local = free_local_port().map_err(|e| e.to_string())?;
+                    match conn.forward(local, remote) {
+                        Ok(()) => return Ok((local, remote, served)),
+                        Err(e) => last = e.to_string(),
                     }
                 }
+                if served {
+                    let _ = conn.run(&unserve_script(&loc2), None);
+                }
+                Err(last)
             },
             move |r| {
+                let _hold = hold;
                 let Some(inner) = me.upgrade().filter(|i| !i.closed.get()) else {
                     // closed meanwhile: undo what was just made
                     if let Ok((l, rp, served)) = r {
@@ -482,6 +552,7 @@ impl Preview {
                         "To preview index.html on this server, it needs one small helper first. Press ▶ Run and it offers to install it.",
                     ),
                     Err(e) if e == "python" => p.say("Couldn't start the preview on the server. It needs Python 3 there."),
+                    Err(e) if e == "not started" => p.say("Couldn't start the preview on the server. Try ⟳ Preview again."),
                     Err(e) => {
                         eprintln!("safyre-code: preview on the server: {e}");
                         p.say("Couldn't reach the server for the preview. Try ⟳ Preview again once it answers.");
@@ -523,17 +594,23 @@ impl Preview {
 
 /// Off the main thread: cancel a forward, and end the preview server when
 /// `unserve` (its script) is given.
+/// The app is held until it is done, so closing the last drop doesn't end
+/// the process first (and leave the server session running).
 fn undo(conn: Conn, local: u16, remote: u16, unserve: Option<String>) {
-    std::thread::spawn(move || {
-        if let Err(e) = conn.cancel_forward(local, remote) {
-            eprintln!("safyre-code: removing the preview forward: {e:#}");
-        }
-        if let Some(script) = unserve
-            && let Err(e) = conn.run(&script, None)
-        {
-            eprintln!("safyre-code: ending the preview server: {e}");
-        }
-    });
+    let hold = gio::Application::default().map(|a| a.hold());
+    background(
+        move || {
+            if let Err(e) = conn.cancel_forward(local, remote) {
+                eprintln!("safyre-code: removing the preview forward: {e:#}");
+            }
+            if let Some(script) = unserve
+                && let Err(e) = conn.run(&script, None)
+            {
+                eprintln!("safyre-code: ending the preview server: {e}");
+            }
+        },
+        move |()| drop(hold),
+    );
 }
 
 /// The ⟳ Preview bead: opens (or opens again) the project's preview drop
@@ -675,7 +752,8 @@ mod tests {
         assert_eq!(navigate(base, "/p", "https://example.com/", true, true), Nav::OpenInBrowser);
         // another port on this computer is another site
         assert_eq!(navigate(base, "/p", "http://localhost:3000/", false, true), Nav::OpenInBrowser);
-        // frames and redirects the page makes by itself load; popups don't
+        // a request the page makes by itself goes ahead (it may be a frame; if it is
+        // the page itself, its response is stopped: see `respond`); popups don't
         assert_eq!(navigate(base, "/p", "https://www.youtube.com/embed/x", false, false), Nav::Load);
         assert_eq!(navigate(base, "/p", "https://ads.example/", true, false), Nav::Ignore);
         assert_eq!(navigate(base, "/p", "mailto:me@example.com", false, true), Nav::Ignore);
@@ -688,36 +766,88 @@ mod tests {
     }
 
     #[test]
+    fn other_sites_never_load_in_the_main_frame() {
+        let base = "http://localhost:40001/";
+        // R26: the page itself going to another site (script, meta refresh,
+        // redirect) is stopped and handed to SafNet
+        assert_eq!(respond(base, "/p", "https://example.com/login", true), Nav::OpenInBrowser);
+        assert_eq!(respond(base, "/p", "http://localhost:3000/", true), Nav::OpenInBrowser);
+        assert_eq!(respond(base, "/p", "http://localhost:40001/next", true), Nav::Load);
+        assert_eq!(respond(base, "/p", "http://127.0.0.1:40001/next", true), Nav::Load);
+        assert_eq!(respond(base, "/p", "about:blank", true), Nav::Load);
+        assert_eq!(respond(base, "/p", "ftp://example.com/x", true), Nav::Ignore);
+        // frames from other sites (videos, maps) load inside the page
+        assert_eq!(respond(base, "/p", "https://www.youtube.com/embed/x", false), Nav::Load);
+        let file = "file:///home/x/site/index.html";
+        assert_eq!(respond(file, "/home/x/site", "file:///home/x/site/b.html", true), Nav::Load);
+        assert_eq!(respond(file, "/home/x/site", "file:///etc/passwd", true), Nav::Ignore);
+        assert_eq!(respond(file, "/home/x/site", "https://example.com/", true), Nav::OpenInBrowser);
+    }
+
+    #[test]
     fn serve_index_on_server() {
         let loc = Location::Remote { host: "vps".into(), path: "/srv/my site's".into() };
         assert_eq!(session(&loc), format!("safyre-prev-{}", loc.id()));
         assert_eq!(parse_served("motd\nport 41234\n"), Ok(41234));
         assert_eq!(parse_served("no tmux\n"), Err(Served::NoHelper));
+        assert_eq!(parse_served("no python\n"), Err(Served::NoPython));
+        assert_eq!(parse_served("not started\n"), Err(Served::Failed));
         assert_eq!(parse_served(""), Err(Served::Failed));
-        // a stand-in tmux shows the session, folder and command it gets
+        // a stand-in tmux shows where it ran and what it got; `fail` makes `new` fail
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("tmux"), "#!/bin/sh\nfor a; do printf '[%s]' \"$a\" >>\"$LOG\"; done; echo >>\"$LOG\"\n").unwrap();
+        std::fs::write(
+            bin.join("tmux"),
+            "#!/bin/sh\npwd -P >>\"$LOG\"\nfor a; do printf '[%s]' \"$a\" >>\"$LOG\"; done; echo >>\"$LOG\"\n[ \"$1\" = new ] && [ -n \"$FAIL\" ] && exit 1\nexit 0\n",
+        )
+        .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("tmux"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["it's a site", "a#(touch PWNED)b", "F#{session_name}#S"] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let here = Location::Remote { host: "vps".into(), path: dir.to_string_lossy().into_owned() };
+            let log = tmp.path().join(format!("log-{}", here.id()));
+            let run = |fail: bool| {
+                let mut c = std::process::Command::new("/bin/sh");
+                c.arg("-c").arg(serve_script(&here)).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).env("LOG", &log);
+                if fail {
+                    c.env("FAIL", "1");
+                }
+                parse_served(&String::from_utf8_lossy(&c.output().unwrap().stdout))
+            };
+            let port = run(false).unwrap();
+            let got = std::fs::read_to_string(&log).unwrap();
+            let id = here.id();
+            let real = std::fs::canonicalize(&dir).unwrap();
+            assert!(got.contains(&format!("[kill-session][-t][=safyre-prev-{id}]")), "{got}");
+            // started in the folder by `cd`; no `-c` (tmux would expand it as a format)
+            assert!(
+                got.contains(&format!(
+                    "{}\n[new][-d][-s][safyre-prev-{id}][python3 -m http.server {port} --bind 127.0.0.1][;][set-option][status][off]",
+                    real.display()
+                )),
+                "{got}"
+            );
+            assert!(!got.contains("[-c]"), "{got}");
+            // tmux failing to start it is not "no Python"
+            assert_eq!(run(true), Err(Served::Failed));
+        }
+        assert!(!tmp.path().join("PWNED").exists());
+        // no python3 on the server
+        let nopy = tmp.path().join("nopy");
+        std::fs::create_dir(&nopy).unwrap();
+        std::os::unix::fs::symlink(bin.join("tmux"), nopy.join("tmux")).unwrap();
+        let site = Location::Remote { host: "vps".into(), path: tmp.path().join("it's a site").to_string_lossy().into_owned() };
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(serve_script(&loc))
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .env("LOG", tmp.path().join("log"))
+            .arg(serve_script(&site))
+            .env("PATH", nopy.display().to_string())
+            .env("LOG", tmp.path().join("log-nopy"))
             .output()
             .unwrap();
-        let port = parse_served(&String::from_utf8_lossy(&out.stdout)).unwrap();
-        let err = std::fs::read_to_string(tmp.path().join("log")).unwrap();
-        let id = loc.id();
-        assert!(err.contains(&format!("[kill-session][-t][=safyre-prev-{id}]")), "{err}");
-        assert!(
-            err.contains(&format!(
-                "[new][-d][-s][safyre-prev-{id}][-c][/srv/my site's][python3 -m http.server {port} --bind 127.0.0.1][;][set-option][status][off]"
-            )),
-            "{err}"
-        );
-        assert_eq!(unserve_script(&loc), format!("tmux kill-session -t '=safyre-prev-{id}' 2>/dev/null; true"));
+        assert_eq!(parse_served(&String::from_utf8_lossy(&out.stdout)), Err(Served::NoPython));
+        assert_eq!(unserve_script(&loc), format!("tmux kill-session -t '=safyre-prev-{}' 2>/dev/null; true", loc.id()));
     }
 }

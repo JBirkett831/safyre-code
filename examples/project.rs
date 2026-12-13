@@ -27,6 +27,7 @@
 //!   claudetext            print the Claude panel's screen
 //!   claude-found <yes|no> <yes|no>   show what a server check found (claude, tmux)
 //!   run | runmenu | runstop | runchange   ▶ Run: press, right-click menu, Stop, Change command…
+//!   runx                  × on the Run tab
 //!   runstate | runtext    print Run's state/command/address / the Run tab's screen
 //!   run-found <yes|no>    show what a server check found (tmux)
 //!   preview | previewclose | previewinfo   ⟳ Preview: open, close, print address and message
@@ -187,6 +188,17 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                 "runmenu" => w.runner().show_menu(),
                 "runstop" => w.runner().stop(),
                 "runchange" => w.runner().ask(),
+                // × on the Run tab itself
+                "runx" => {
+                    let close = w.runner().terminal().and_then(|t| {
+                        let nb = t.ancestor(gtk::Notebook::static_type())?.downcast::<gtk::Notebook>().ok()?;
+                        nb.tab_label(&t)?.last_child()?.downcast::<gtk::Button>().ok()
+                    });
+                    match close {
+                        Some(b) => b.emit_clicked(),
+                        None => eprintln!("no Run tab"),
+                    }
+                }
                 "runstate" => {
                     let r = w.runner();
                     eprintln!(
