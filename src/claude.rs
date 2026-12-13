@@ -19,6 +19,9 @@ use vte4::prelude::*;
 
 /// Anthropic's official install command, run in the panel on a server.
 pub const INSTALL_CLAUDE: &str = "curl -fsSL https://claude.ai/install.sh | bash";
+/// The official installer puts `claude` in ~/.local/bin, which a server's
+/// PATH for non-interactive commands often lacks (Ubuntu/Debian).
+const LOCAL_BIN: &str = "PATH=\"$PATH:$HOME/.local/bin\"";
 /// Installs tmux on Fedora/RHEL or Debian/Ubuntu servers (the owner is root).
 pub const INSTALL_TMUX: &str = "dnf -y install tmux || apt-get install -y tmux";
 
@@ -37,13 +40,16 @@ pub fn session(loc: &Location) -> String {
 }
 
 /// What the panel runs. Local: `claude` (started in the project folder).
-/// Server: `ssh -t host 'cd <dir> && tmux new -A -s safyre-claude-<id> claude'`
+/// Server: `ssh -t host 'cd <dir> && PATH="$PATH:$HOME/.local/bin" tmux new -A
+/// -s safyre-claude-<id> claude \; set-option status off'` (the installer's
+/// folder on PATH; no tmux status bar in this session)
 /// over the shared connection (`conn`; made for the host when None).
 pub fn argv(loc: &Location, conn: Option<&Conn>) -> Vec<String> {
     match loc {
         Location::Local(_) => vec!["claude".into()],
         Location::Remote { host, path } => {
-            let cmd = format!("cd {} && tmux new -A -s {} claude", sh(path), session(loc));
+            // `\;` reaches tmux as `;` (its command separator), not the shell
+            let cmd = format!("cd {} && {LOCAL_BIN} tmux new -A -s {} claude \\; set-option status off", sh(path), session(loc));
             remote(host, conn, &cmd)
         }
     }
@@ -54,7 +60,7 @@ pub fn argv(loc: &Location, conn: Option<&Conn>) -> Vec<String> {
 /// `claude` in ~/.local/bin, which a fresh server's PATH may not have yet.
 pub fn install_claude_argv(loc: &Location, conn: Option<&Conn>) -> Vec<String> {
     let Location::Remote { host, path } = loc else { return argv(loc, conn) };
-    let cmd = format!("{INSTALL_CLAUDE} && cd {} && PATH=\"$PATH:$HOME/.local/bin\" claude", sh(path));
+    let cmd = format!("{INSTALL_CLAUDE} && cd {} && {LOCAL_BIN} claude", sh(path));
     remote(host, conn, &cmd)
 }
 
@@ -78,7 +84,7 @@ fn remote(host: &str, conn: Option<&Conn>, cmd: &str) -> Vec<String> {
 
 /// Asked once per drop on a server: is `claude` there, is `tmux` there?
 pub fn server_check_script() -> &'static str {
-    "for c in claude tmux; do if command -v \"$c\" >/dev/null 2>&1; then echo \"$c yes\"; else echo \"$c no\"; fi; done"
+    "PATH=\"$PATH:$HOME/.local/bin\"; for c in claude tmux; do if command -v \"$c\" >/dev/null 2>&1; then echo \"$c yes\"; else echo \"$c no\"; fi; done"
 }
 
 /// What the server check found.
@@ -463,7 +469,9 @@ mod tests {
         let id = loc.id();
         assert_eq!(session(&loc), format!("safyre-claude-{id}"));
         let v = argv(&loc, Some(&conn));
-        let cmd = format!(r"cd '/srv/it'\''s a $(bot) `x`' && tmux new -A -s safyre-claude-{id} claude");
+        let cmd = format!(
+            r#"cd '/srv/it'\''s a $(bot) `x`' && PATH="$PATH:$HOME/.local/bin" tmux new -A -s safyre-claude-{id} claude \; set-option status off"#
+        );
         let want = conn.interactive_argv(Some(&cmd));
         assert_eq!(v, want);
         assert_eq!(&v[..2], ["ssh", "-o"]);
@@ -475,7 +483,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        std::fs::write(bin.join("tmux"), "#!/bin/sh\necho \"$(pwd -P)|$*\"\n").unwrap();
+        std::fs::write(bin.join("tmux"), "#!/bin/sh\necho \"$(pwd -P)|$*|$PATH\"\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("tmux"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let here = Location::Remote { host: "vps".into(), path: dir.to_string_lossy().into_owned() };
@@ -484,12 +492,20 @@ mod tests {
             .arg("-c")
             .arg(&remote)
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", "/home/owner")
             .output()
             .unwrap();
         let real = std::fs::canonicalize(&dir).unwrap();
+        // the `;` reaches tmux as its own word (status bar off for this
+        // session only), and the installer's folder is on PATH
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
-            format!("{}|new -A -s safyre-claude-{} claude", real.display(), here.id())
+            format!(
+                "{}|new -A -s safyre-claude-{} claude ; set-option status off|{}:/usr/bin:/bin:/home/owner/.local/bin",
+                real.display(),
+                here.id(),
+                bin.display()
+            )
         );
         // local: plain `claude`, the folder is the terminal's working folder
         assert_eq!(argv(&Location::Local("/home/x/p q".into()), None), ["claude"]);
@@ -529,11 +545,13 @@ mod tests {
     #[test]
     fn server_check_finds_claude_and_tmux() {
         let script = server_check_script();
-        let run = |path: &str| {
-            let out = std::process::Command::new("/bin/sh").arg("-c").arg(script).env("PATH", path).output().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let no_home = tmp.path().join("empty-home").display().to_string();
+        let run_in = |path: &str, home: &str| {
+            let out = std::process::Command::new("/bin/sh").arg("-c").arg(script).env("PATH", path).env("HOME", home).output().unwrap();
             parse_check(&String::from_utf8_lossy(&out.stdout))
         };
-        let tmp = tempfile::tempdir().unwrap();
+        let run = |path: &str| run_in(path, &no_home);
         use std::os::unix::fs::PermissionsExt;
         for name in ["claude", "tmux"] {
             let d = tmp.path().join(format!("only-{name}"));
@@ -545,6 +563,12 @@ mod tests {
         assert_eq!(run(&only("claude")), Found { claude: true, tmux: false });
         assert_eq!(run(&only("tmux")), Found { claude: false, tmux: true });
         assert_eq!(run(&format!("{}:{}", only("claude"), only("tmux"))), Found { claude: true, tmux: true });
+        // the official installer's place counts even when PATH lacks it
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(home.join(".local/bin/claude"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(home.join(".local/bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run_in(&only("tmux"), &home.display().to_string()), Found { claude: true, tmux: true });
         // login noise around the answer doesn't confuse it
         assert_eq!(parse_check("Welcome!\nclaude yes\ntmux no\n"), Found { claude: true, tmux: false });
         assert_eq!(parse_check(""), Found { claude: false, tmux: false });
