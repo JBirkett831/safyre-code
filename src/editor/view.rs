@@ -138,6 +138,28 @@ impl EditorTabs {
         Ok(())
     }
 
+    /// Open a file at `line` (1-based) and select `cols` (char columns) there,
+    /// scrolled into view (search results).
+    pub fn goto(&self, path: &str, line: u32, cols: Option<std::ops::Range<usize>>) -> anyhow::Result<()> {
+        self.open(path)?;
+        let Some(t) = self.tab(path) else { return Ok(()) };
+        let b = &t.buffer;
+        let Some(mut start) = b.iter_at_line(line.saturating_sub(1) as i32) else { return Ok(()) };
+        let mut end = start;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        let len = end.line_offset() as usize;
+        let cols = cols.unwrap_or(0..0);
+        start.set_line_offset(cols.start.min(len) as i32);
+        end.set_line_offset(cols.end.clamp(cols.start, len).min(len) as i32);
+        b.select_range(&start, &end);
+        // the view scrolls once it has its size
+        let (view, mark) = (t.view.clone(), b.get_insert());
+        glib::idle_add_local_once(move || view.scroll_to_mark(&mark, 0.1, true, 0.0, 0.3));
+        Ok(())
+    }
+
     /// Reopen a file with text from the recovery store (project reopened after
     /// a crash or a lost connection). Differs from disk → the conflict bar.
     /// An open tab with edits of its own is left alone (the copy stays stored).

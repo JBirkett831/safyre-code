@@ -33,6 +33,12 @@
 //!   preview | previewclose | previewinfo   ⟳ Preview: open, close, print address and message
 //!   webshot <name>        save the preview's page as <dir>/<name>-web.png
 //!   js <code>             run JavaScript in the preview page
+//!   find <query> | findre <pattern> | findcase <query>   find in project (plain / pattern / match case)
+//!   with <text> | replace  "Replace with" and Replace all (then `click Replace` in the question)
+//!   hit <n>               open result row n (0 = first file row)
+//!   findstatus            print the search status line, the replace note and whether it shows
+//!   jump | jumpq <text> | jumpenter | jumpshown   Ctrl+P box: open/close, type, Enter, print rows
+//!   at                    print the tab in front and its cursor line / selection
 
 mod common;
 
@@ -251,6 +257,26 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                         });
                     }
                 }
+                "find" => w.search().set_query(arg, false, false),
+                "findre" => w.search().set_query(arg, true, false),
+                "findcase" => w.search().set_query(arg, false, true),
+                "with" => w.search().set_replacement(arg),
+                "replace" => w.search().press_replace(),
+                "hit" => w.search().activate(arg.parse().expect("row")),
+                "findstatus" => eprintln!("findstatus {:?} searching {}", w.search().status(), w.searching()),
+                "jump" => w.jump().toggle(),
+                "jumpq" => w.jump().set_query(arg),
+                "jumpenter" => w.jump().press_enter(),
+                "jumpshown" => eprintln!("jumpshown open {} {:?}", w.jump().is_open(), w.jump().shown()),
+                "at" => match w.tabs().active_view() {
+                    Some(v) => {
+                        let b = v.buffer();
+                        let ins = b.iter_at_mark(&b.get_insert());
+                        let sel = b.selection_bounds().map(|(s, e)| b.text(&s, &e, false).to_string());
+                        eprintln!("at {:?} line {} selected {:?} unsaved {:?}", w.tabs().active_path(), ins.line() + 1, sel, w.tabs().active_path().map(|p| w.tabs().is_unsaved(&p)));
+                    }
+                    None => eprintln!("at nothing open"),
+                },
                 _ => eprintln!("unknown command"),
             }
         }

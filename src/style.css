@@ -126,3 +126,29 @@ window.safyre-code.dark button.bead.running { background: rgba(224, 166, 58, 0.2
 window.safyre-code .preview-header { padding: 8px 14px 4px 18px; }
 window.safyre-code .preview-view { border-radius: 14px; margin: 4px 8px 8px 8px; }
 window.safyre-code .preview-empty { padding: 32px; }
+/* Find in project (files pane) and the file jump box (Ctrl/Super+P). */
+window.safyre-code .search-panel { padding: 4px 4px 0 4px; }
+window.safyre-code .search-title { font-weight: 600; margin-left: 6px; }
+window.safyre-code .search-panel entry, window.safyre-code .search-panel button, window.safyre-code .jump entry { border-radius: 999px; }
+window.safyre-code .search-panel button.toggle { padding: 2px 9px; min-height: 0; font-family: monospace; }
+window.safyre-code .search-panel button.toggle:checked { background: rgba(224, 166, 58, 0.35); }
+window.safyre-code listview.search-results, window.safyre-code .search-panel scrolledwindow, window.safyre-code .jump scrolledwindow { background: transparent; }
+window.safyre-code listview.search-results > row { border-radius: 8px; padding: 1px 4px; }
+window.safyre-code .hit-file { margin-top: 6px; }
+window.safyre-code .hit-line { opacity: 0.5; font-family: monospace; font-size: 12px; }
+window.safyre-code .hit-text { font-family: monospace; font-size: 12px; }
+window.safyre-code .hit-file .hit-text { font-family: "Inter", sans-serif; font-size: 13px; }
+window.safyre-code .search-status { font-size: 12px; opacity: 0.7; margin: 0 6px; }
+window.safyre-code .search-note { font-size: 12px; margin: 0 6px; padding: 4px 10px; border-radius: 12px; background: rgba(240, 180, 60, 0.18); }
+window.safyre-code .jump { padding: 6px; min-width: 460px; }
+window.safyre-code .jump-list { background: transparent; }
+window.safyre-code .jump-list > row { border-radius: 8px; padding: 4px 10px; background: transparent; }
+window.safyre-code .jump-list > row:selected { background: rgba(224, 166, 58, 0.28); color: inherit; }
+window.safyre-code .jump-name { font-weight: 600; }
+window.safyre-code.dark .search-panel label, window.safyre-code.dark .jump label { color: #eee; }
+window.safyre-code.dark .search-panel entry, window.safyre-code.dark .jump entry { background: rgba(255, 255, 255, 0.08); color: #eee; }
+window.safyre-code.dark .search-panel button.toggle { background: rgba(255, 255, 255, 0.08); color: #eee; border-color: rgba(255, 255, 255, 0.15); box-shadow: none; }
+window.safyre-code.dark .search-panel button.toggle:checked { background: rgba(224, 166, 58, 0.45); }
+window.safyre-code.dark .search-note { background: rgba(240, 180, 60, 0.22); }
+window.safyre-code.dark .search-panel entry image, window.safyre-code.dark .jump entry image { color: #bbb; }
+window.safyre-code.dark .jump-list > row:hover:not(:selected) { background: rgba(255, 255, 255, 0.06); }

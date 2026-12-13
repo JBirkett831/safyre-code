@@ -6,12 +6,14 @@
 use crate::claude::ClaudePanel;
 use crate::editor::view::{CloseState, EditorTabs};
 use crate::fs::ProjectFs;
+use crate::jump::Jump;
 use crate::keys::{self, Mods, Shortcut};
 use crate::location::Location;
 use crate::preview::PreviewButton;
 use crate::projects::{Panes, Project, Store};
 use crate::recovery::Recovery;
 use crate::run::Run;
+use crate::search::{SearchPanel, Shell};
 use crate::ssh::Conn;
 use crate::term::Terminals;
 use crate::tree::{FileTree, under};
@@ -130,6 +132,10 @@ struct Inner {
     shared: Shared,
     tabs: EditorTabs,
     tree: FileTree,
+    /// The files pane: the tree ("files") or find in project ("search").
+    files_stack: gtk::Stack,
+    search: SearchPanel,
+    jump: Jump,
     terminals: Terminals,
     /// None when there is no `claude` here (no pane, no Super+L).
     claude: Option<ClaudePanel>,
@@ -226,7 +232,16 @@ impl ProjectWindow {
             b
         };
         let files = slot("files-pane");
-        files.append(&tree.widget());
+        let shell = match &loc {
+            Location::Local(_) => Shell::Local,
+            Location::Remote { host, .. } => Shell::Remote(Conn::new(host)),
+        };
+        let search = SearchPanel::new(tabs.clone(), &root, shell.clone());
+        let files_stack = gtk::Stack::new();
+        files_stack.add_named(&tree.widget(), Some("files"));
+        files_stack.add_named(&search.widget(), Some("search"));
+        files_stack.set_visible_child_name("files");
+        files.append(&files_stack);
         let editor = slot("editor-pane");
         let empty = gtk::Label::new(Some("No file open"));
         empty.add_css_class("placeholder");
@@ -235,6 +250,8 @@ impl ProjectWindow {
         editor_stack.add_named(&empty, Some("empty"));
         editor_stack.set_visible_child_name("empty");
         editor.append(&editor_stack);
+        // the pane lives as long as the drop: a safe parent for the popover
+        let jump = Jump::new(&editor, tabs.clone(), &root, shell);
         let layout = layout(crate::claude::local_available());
         let conn = loc.host().map(Conn::new);
         let terminals = Terminals::new(&loc, conn.clone());
@@ -277,6 +294,9 @@ impl ProjectWindow {
                 shared: shared.clone(),
                 tabs: tabs.clone(),
                 tree,
+                files_stack,
+                search,
+                jump,
                 terminals,
                 claude: panel,
                 layout,
@@ -362,9 +382,54 @@ impl ProjectWindow {
     pub fn previewer(&self) -> PreviewButton {
         self.inner.previewer.clone()
     }
-    /// The files pane (the tree is its first child; search results can go below).
+    /// The files pane (holds the tree or find in project).
     pub fn files_pane(&self) -> gtk::Box {
         self.inner.slots[Pane::Files as usize].clone()
+    }
+
+    /// Find in project (in the files pane).
+    pub fn search(&self) -> SearchPanel {
+        self.inner.search.clone()
+    }
+
+    /// Ctrl/Super+P's file jump.
+    pub fn jump(&self) -> Jump {
+        self.inner.jump.clone()
+    }
+
+    /// Whether the files pane shows find in project rather than the tree.
+    pub fn searching(&self) -> bool {
+        self.inner.files_stack.visible_child_name().as_deref() == Some("search")
+    }
+
+    /// Ctrl/Super+Shift+F: find in project in the files pane (shown if
+    /// hidden), starting from the editor's one-line selection. Pressed again
+    /// while typing there: back to the files.
+    pub fn project_search(&self) {
+        let i = &self.inner;
+        let focus_in = GtkWindowExt::focus(&i.window).is_some_and(|f| f.is_ancestor(&i.search.widget()));
+        if self.searching() && focus_in && self.shown(Pane::Files) {
+            self.show_files();
+            return;
+        }
+        if !self.shown(Pane::Files) {
+            self.toggle(Pane::Files);
+        }
+        i.files_stack.set_visible_child_name("search");
+        let picked = i.tabs.active_view().and_then(|v| {
+            let b = v.buffer();
+            let (s, e) = b.selection_bounds()?;
+            (s.line() == e.line()).then(|| b.text(&s, &e, false).to_string())
+        });
+        i.search.focus(picked.as_deref());
+    }
+
+    /// Back from find in project to the file tree.
+    pub fn show_files(&self) {
+        self.inner.files_stack.set_visible_child_name("files");
+        if let Some(v) = self.inner.tabs.active_view() {
+            v.grab_focus();
+        }
     }
 
     /// The bottom pane's terminal tabs.
@@ -455,8 +520,9 @@ impl ProjectWindow {
             Some(Shortcut::ToggleFiles) => self.toggle(Pane::Files),
             Some(Shortcut::ToggleTerminal) => self.toggle(Pane::Terminal),
             Some(Shortcut::ToggleClaude) => self.toggle(Pane::Claude),
-            // file jump and project search arrive with search
-            Some(Shortcut::FileJump | Shortcut::ProjectSearch) | None => return false,
+            Some(Shortcut::FileJump) => self.inner.jump.toggle(),
+            Some(Shortcut::ProjectSearch) => self.project_search(),
+            None => return false,
             Some(s) => return self.inner.tabs.act(s),
         }
         true
@@ -527,6 +593,12 @@ impl ProjectWindow {
 
     fn wire(&self, editor_stack: &gtk::Stack) {
         let i = &self.inner;
+        let me = Rc::downgrade(&self.inner);
+        i.search.connect_back(move || {
+            if let Some(inner) = me.upgrade() {
+                ProjectWindow { inner }.show_files();
+            }
+        });
         // pane sizes: the end panes get their size once the window has one
         for (n, p) in [i.main.clone(), i.outer.clone()].into_iter().enumerate() {
             let me = Rc::downgrade(&self.inner);
