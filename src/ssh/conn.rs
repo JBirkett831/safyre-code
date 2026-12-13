@@ -71,7 +71,8 @@ pub trait Runner {
 #[derive(Debug, Clone)]
 pub struct Conn {
     host: String,
-    dir: PathBuf,
+    /// None: no safe socket folder, so run unshared.
+    dir: Option<PathBuf>,
 }
 
 /// Where the sockets live: `$XDG_RUNTIME_DIR/safyre-code`, else
@@ -84,18 +85,18 @@ pub fn control_dir_path(xdg: Option<&str>, uid: u32) -> PathBuf {
 }
 
 /// Create the socket folder (0700) and make sure it is ours. If it isn't
-/// (someone pre-made it in /tmp), return a folder that can't exist so ssh
-/// just runs without sharing instead of using a hijackable socket.
-fn control_dir() -> PathBuf {
+/// (someone pre-made it in /tmp), return None: ssh then runs without
+/// sharing instead of using a hijackable socket.
+fn control_dir() -> Option<PathBuf> {
     let uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
     let dir = control_dir_path(std::env::var("XDG_RUNTIME_DIR").ok().as_deref(), uid);
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() && m.uid() == uid => {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            dir
+            Some(dir)
         }
-        _ => PathBuf::from("/nonexistent/safyre-code"),
+        _ => None,
     }
 }
 
@@ -106,7 +107,7 @@ impl Conn {
 
     /// For tests: pick the socket folder.
     pub fn with_dir(host: &str, dir: PathBuf) -> Conn {
-        Conn { host: host.to_string(), dir }
+        Conn { host: host.to_string(), dir: Some(dir) }
     }
 
     pub fn host(&self) -> &str {
@@ -114,7 +115,10 @@ impl Conn {
     }
 
     pub fn master_args(&self) -> Vec<String> {
-        let dir = self.dir.to_string_lossy().replace('%', "%%");
+        let Some(dir) = &self.dir else {
+            return ["-o", "ControlMaster=no", "-o", "ControlPath=none"].map(String::from).to_vec();
+        };
+        let dir = dir.to_string_lossy().replace('%', "%%");
         vec![
             "-o".into(),
             "ControlMaster=auto".into(),
@@ -253,6 +257,8 @@ mod tests {
             "ssh|-o|ControlMaster=auto|-o|ControlPath=/run/u/safyre-code/%C|-o|ControlPersist=10m|-t|--|web 1|tmux attach"
         );
         assert_eq!(c.interactive_argv(None).last().unwrap(), "web 1");
+        let none = Conn { host: "h".into(), dir: None };
+        assert_eq!(none.master_args().join(" "), "-o ControlMaster=no -o ControlPath=none");
         let odd = Conn::with_dir("h", PathBuf::from("/a%b"));
         assert!(odd.master_args()[3].contains("/a%%b/%C"));
     }

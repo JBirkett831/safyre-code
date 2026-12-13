@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -26,22 +26,26 @@ pub fn hosts(text: &str) -> Vec<String> {
     v
 }
 
-fn clean(s: &str) -> String {
-    s.replace(['\n', '\r'], "")
-}
-
-/// A ready-to-append `Host` block.
-pub fn block(name: &str, address: &str, user: &str, key: Option<&str>) -> String {
-    let mut b = format!("Host {}\n  HostName {}\n  User {}\n", clean(name), clean(address), clean(user));
+/// A ready-to-append `Host` block. Name, address and user must be one word
+/// (no spaces or line breaks); the key path may have spaces, not line breaks.
+pub fn block(name: &str, address: &str, user: &str, key: Option<&str>) -> Result<String> {
+    for (what, v) in [("name", name), ("address", address), ("user", user)] {
+        if v.is_empty() || v.contains(char::is_whitespace) {
+            bail!("The server {what} can't be empty or contain spaces");
+        }
+    }
+    let mut b = format!("Host {name}\n  HostName {address}\n  User {user}\n");
     if let Some(k) = key {
-        let k = clean(k);
+        if k.contains(['\n', '\r']) {
+            bail!("The key path can't contain line breaks");
+        }
         if k.contains(char::is_whitespace) {
             b.push_str(&format!("  IdentityFile \"{k}\"\n"));
         } else {
             b.push_str(&format!("  IdentityFile {k}\n"));
         }
     }
-    b
+    Ok(b)
 }
 
 /// Append a block to an ssh config file (created 0600 if missing).
@@ -80,13 +84,17 @@ mod tests {
 
     #[test]
     fn block_format() {
-        assert_eq!(block("vps", "1.2.3.4", "root", None), "Host vps\n  HostName 1.2.3.4\n  User root\n");
+        assert_eq!(block("vps", "1.2.3.4", "root", None).unwrap(), "Host vps\n  HostName 1.2.3.4\n  User root\n");
         assert_eq!(
-            block("vps", "1.2.3.4", "root", Some("~/.ssh/id")),
+            block("vps", "1.2.3.4", "root", Some("~/.ssh/id")).unwrap(),
             "Host vps\n  HostName 1.2.3.4\n  User root\n  IdentityFile ~/.ssh/id\n"
         );
         // a newline in a field can't smuggle in another directive
-        assert!(!block("a\nProxyCommand x", "h", "u", None).contains("\nProxyCommand"));
+        assert!(block("a\nProxyCommand x", "h", "u", None).is_err());
+        assert!(block("a", "h h", "u", None).is_err());
+        assert!(block("a", "h", "", None).is_err());
+        assert!(block("a", "h", "u", Some("k\nProxyCommand x")).is_err());
+        assert!(block("a", "h", "u", Some("/my keys/id")).unwrap().ends_with("IdentityFile \"/my keys/id\"\n"));
     }
 
     #[test]
