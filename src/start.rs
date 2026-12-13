@@ -5,7 +5,7 @@
 
 use crate::fs::{ProjectFs, local::LocalFs, remote::RemoteFs};
 use crate::location::Location;
-use crate::projects::Store;
+use crate::projects::{Project, Store};
 use crate::ssh::Conn;
 use crate::window::{ProjectWindow, Shared};
 use gtk::gio;
@@ -64,11 +64,22 @@ pub fn open_project(app: &gtk::Application, shared: &Shared, loc: &Location, fs:
         w.present();
         return w;
     }
-    let project = shared.store.borrow_mut().touch(loc).clone();
+    // `open` marks it opened; a new project starts with default panes
+    let known = shared.store.borrow_mut().get_mut(loc).map(|p| p.clone());
+    let project = known.unwrap_or_else(|| Project {
+        location: loc.clone(),
+        last_opened: 0,
+        run_command: None,
+        open_tabs: Vec::new(),
+        panes: Default::default(),
+    });
     let w = ProjectWindow::open(app, &project, fs, shared.clone());
     w.present();
     w
 }
+
+/// Pages `servers.rs` adds to the start drop.
+const SERVER_PAGES: [&str; 3] = ["hosts", "add", "picker"];
 
 thread_local! {
     static CURRENT: RefCell<Option<StartDrop>> = const { RefCell::new(None) };
@@ -284,6 +295,19 @@ impl StartDrop {
         self.refresh();
         self.inner.stack.set_visible_child_name("projects");
         self.inner.search.grab_focus();
+        // the server pages (and the picker's connection) go; not while the
+        // Back press that got us here is still being handled
+        let st = self.inner.stack.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(st) = st.upgrade() else { return };
+            for name in SERVER_PAGES {
+                if st.visible_child_name().as_deref() != Some(name)
+                    && let Some(p) = st.child_by_name(name)
+                {
+                    st.remove(&p);
+                }
+            }
+        });
     }
 
     /// One line under the pages; `error` draws it red. None hides it.
@@ -373,18 +397,28 @@ impl StartDrop {
         remove.add_css_class("flat");
         let pop = gtk::Popover::builder().child(&remove).has_arrow(false).build();
         pop.set_parent(&btn);
-        pop.connect_closed(|p| {
-            let p = p.clone();
-            // unparent after the closing signal has finished
-            glib::idle_add_local_once(move || p.unparent());
+        // Remove waits until the popover is off its bead: rebuilding the beads
+        // while the popover is still a child of one frees it under GTK.
+        let removing: Rc<RefCell<Option<Location>>> = Rc::default();
+        let (w, r) = (self.downgrade(), removing.clone());
+        pop.connect_closed(move |p| {
+            let (p, w, r) = (p.clone(), w.clone(), r.clone());
+            // after the closing signal has finished
+            glib::idle_add_local_once(move || {
+                if p.parent().is_some() {
+                    p.unparent();
+                }
+                let loc = r.borrow_mut().take();
+                if let (Some(loc), Some(d)) = (loc, w.upgrade()) {
+                    d.remove(&loc);
+                }
+            });
         });
-        let (w, loc, pw) = (self.downgrade(), loc.clone(), pop.downgrade());
+        let (loc, pw) = (loc.clone(), pop.downgrade());
         remove.connect_clicked(move |_| {
+            *removing.borrow_mut() = Some(loc.clone());
             if let Some(p) = pw.upgrade() {
                 p.popdown();
-            }
-            if let Some(d) = w.upgrade() {
-                d.remove(&loc);
             }
         });
         pop.popup();

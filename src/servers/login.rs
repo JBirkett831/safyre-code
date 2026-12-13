@@ -135,13 +135,17 @@ fn login_drop(app: &gtk::Application, host: &str, on_done: Box<dyn FnOnce(bool)>
     term_colours(&term);
     LOGINS.with(|l| l.borrow_mut().push((host.to_string(), Login { window: window.clone(), waiting: vec![on_done] })));
 
-    let argv = conn.interactive_argv(Some("true"));
+    let argv = sign_in_argv(&conn);
     let start = {
-        let (term, row) = (term.clone(), row.clone());
+        let (term, row, failed) = (term.clone(), row.clone(), failed.clone());
         Rc::new(move || {
             show_row(&row, false);
             term.reset(true, true);
-            spawn(&term, &argv);
+            let (row, failed) = (row.clone(), failed.clone());
+            spawn(&term, &argv, move || {
+                failed.set_text("Couldn't start the sign-in.");
+                show_row(&row, true);
+            });
             term.grab_focus();
         })
     };
@@ -179,7 +183,15 @@ fn show_row(row: &gtk::Box, on: bool) {
 
 /// Start `argv` in the terminal (small and local: the terminal panel has
 /// its own spawning).
-fn spawn(term: &vte4::Terminal, argv: &[String]) {
+/// `ssh <shared connection> -t -- host true`, giving up on an unreachable
+/// server after 15 s like every other connection.
+pub fn sign_in_argv(conn: &Conn) -> Vec<String> {
+    let mut v = conn.interactive_argv(Some("true"));
+    v.splice(1..1, ["-o".to_string(), "ConnectTimeout=15".to_string()]);
+    v
+}
+
+fn spawn(term: &vte4::Terminal, argv: &[String], failed: impl FnOnce() + 'static) {
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let t = term.downgrade();
     term.spawn_async(
@@ -192,9 +204,9 @@ fn spawn(term: &vte4::Terminal, argv: &[String]) {
         -1,
         None::<&gio::Cancellable>,
         move |r| {
-            if let (Err(e), Some(t)) = (r, t.upgrade()) {
+            if let (Err(e), Some(_)) = (r, t.upgrade()) {
                 eprintln!("safyre-code: starting ssh: {e}");
-                t.feed(b"Couldn't start the sign-in.\r\n");
+                failed();
             }
         },
     );
@@ -211,6 +223,15 @@ fn term_colours(term: &vte4::Terminal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_in_argv_times_out() {
+        let c = Conn::with_dir("vps", std::path::PathBuf::from("/run/u/sc"));
+        assert_eq!(
+            sign_in_argv(&c).join(" "),
+            "ssh -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath=/run/u/sc/%C -o ControlPersist=10m -t -- vps true"
+        );
+    }
 
     #[test]
     fn sign_in_failure_in_plain_words() {

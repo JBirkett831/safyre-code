@@ -10,7 +10,7 @@ mod picker;
 pub use login::{needs_sign_in, reconnect_interactive, sign_in_failure};
 pub use picker::{picker_entries, show_picker};
 
-use crate::ssh::{Conn, config};
+use crate::ssh::{Conn, SshError, config};
 use crate::start::StartDrop;
 use anyhow::{Context, Result};
 use gtk::prelude::*;
@@ -22,6 +22,15 @@ use std::path::{Path, PathBuf};
 /// Errors are plain words for the line under the form.
 pub fn add_form(name: &str, address: &str, user: &str, key: &str, existing: &[String]) -> Result<String, String> {
     let (name, address, user, key) = (name.trim(), address.trim(), user.trim(), key.trim());
+    // the name also names folders (recovery copies) and is matched as typed
+    if !name.is_empty() && !name.contains(char::is_whitespace) {
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')) {
+            return Err("The name can only use letters, numbers, . _ and -".into());
+        }
+        if name.starts_with(['-', '.']) {
+            return Err("The name can't start with - or .".into());
+        }
+    }
     for (what, v, empty) in [
         ("name", name, "Type a name for the server"),
         ("address", address, "Type the server's address"),
@@ -279,13 +288,21 @@ pub fn connect(drop: &StartDrop, host: &str, then: impl FnOnce(Conn) + 'static) 
     let c = conn.clone();
     let w = drop.downgrade();
     background(
-        move || c.is_up() || c.run("true", None).is_ok_and(|o| o.status.success()),
-        move |ok| {
+        move || if c.is_up() { Ok(()) } else { c.run("true", None).map(|_| ()) },
+        move |r: Result<(), SshError>| {
             let Some(d) = w.upgrade() else { return };
             d.set_busy(None);
-            if ok {
-                then(conn);
-                return;
+            match r {
+                Ok(()) => {
+                    then(conn);
+                    return;
+                }
+                // nothing to answer for a server that can't be reached
+                Err(SshError::Down) => {
+                    d.set_status(Some(&format!("Couldn't reach {host}. Check the address and that the server is on.", host = conn.host())), true);
+                    return;
+                }
+                Err(_) => {}
             }
             let w = d.downgrade();
             let host = conn.host().to_string();
@@ -322,8 +339,15 @@ mod tests {
         assert_eq!(add_form("a", "h", "u u", "", &none).unwrap_err(), "The user can't contain spaces");
         // patterns, comments and quotes would change what the file means
         for bad in ["web*", "a?", "!a", "a#b", "a\"b"] {
-            assert_eq!(add_form(bad, "h", "u", "", &none).unwrap_err(), "The name can't contain * ? ! # or \"", "{bad}");
+            assert_eq!(add_form("a", bad, "u", "", &none).unwrap_err(), "The address can't contain * ? ! # or \"", "{bad}");
         }
+        for bad in ["web*", "a/b", "=a", "a#b", "é"] {
+            assert_eq!(add_form(bad, "h", "u", "", &none).unwrap_err(), "The name can only use letters, numbers, . _ and -", "{bad}");
+        }
+        for bad in ["..", ".a", "-a"] {
+            assert_eq!(add_form(bad, "h", "u", "", &none).unwrap_err(), "The name can't start with - or .", "{bad}");
+        }
+        assert!(add_form("web-1.prod_2", "h", "u", "", &none).is_ok());
         assert_eq!(add_form("a", "h#x", "u", "", &none).unwrap_err(), "The address can't contain * ? ! # or \"");
         assert_eq!(add_form("a", "h", "u", "k\"x", &none).unwrap_err(), "The key file can't contain \" or line breaks");
         assert_eq!(add_form("a", "h", "u", "k\nProxyCommand x", &none).unwrap_err(), "The key file can't contain \" or line breaks");

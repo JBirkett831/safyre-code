@@ -33,9 +33,10 @@ pub fn run() -> glib::ExitCode {
 }
 
 /// The project list and recovery store every drop shares. Without a home
-/// folder they live in a temp folder for this run.
+/// folder they live in this user's own runtime folder (0700, not a shared
+/// /tmp path) for this session.
 fn load_shared() -> Shared {
-    let spare = std::env::temp_dir().join("safyre-code");
+    let spare = glib::user_runtime_dir().join("safyre-code-data");
     let list = projects::default_path().unwrap_or_else(|| spare.join("projects.json"));
     let rec = recovery::default_root().unwrap_or_else(|| spare.join("recovery"));
     Shared { store: Rc::new(RefCell::new(Store::load(&list))), rec: Rc::new(Recovery::new(rec)) }
