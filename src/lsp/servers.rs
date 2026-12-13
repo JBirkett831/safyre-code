@@ -97,8 +97,21 @@ pub fn found_here(programs: &[String]) -> BTreeSet<String> {
 }
 
 /// The script that starts `cmd` in the project folder on a server.
+///
+/// Our input reaches the server through a FIFO fed by `cat`, so the end of
+/// the connection is seen even when the server ignores it: `cat` ends, then
+/// the server is told to stop (TERM, then KILL 2 s later). (The ssh session's
+/// parent process is shared by every channel of the shared connection, so
+/// watching it would only catch the whole connection going.) The script ends
+/// as soon as the server does, so a server that dies shows up as ssh ending.
 pub fn remote_script(root: &str, cmd: &str) -> String {
-    format!("cd {} && {LOCAL_BIN} && exec {cmd}", sh(root))
+    format!(
+        "cd {} && {LOCAL_BIN} && d=$(mktemp -d) && mkfifo \"$d/in\" && {{ \
+         {cmd} <\"$d/in\" & p=$!; \
+         {{ cat >\"$d/in\"; kill $p; sleep 2; kill -9 $p; }} <&0 >/dev/null 2>&1 & c=$!; \
+         wait $p; s=$?; kill $c 2>/dev/null; rm -rf \"$d\"; exit $s; }}",
+        sh(root)
+    )
 }
 
 #[cfg(test)]
@@ -158,19 +171,86 @@ mod tests {
         assert_eq!(parse_found(&String::from_utf8_lossy(&out.stdout)), ["pylsp".to_string()].into());
         assert_eq!(found_here(&[bin.join("pylsp").to_string_lossy().into_owned()]).len(), 1);
         assert!(found_here(&["no-such-server-x".into()]).is_empty());
-        // the start script lands in the folder (hostile name) and finds ~/.local/bin
+        // the start script lands in the folder (hostile name), finds
+        // ~/.local/bin, and the server reads what we send; it ends by itself
+        // while our side is still open (so ssh ends and we notice)
         let dir = tmp.path().join("it's a $(bot)");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(bin.join("srv"), "#!/bin/sh\necho \"$(pwd -P)|$*\"\n").unwrap();
+        std::fs::write(bin.join("srv"), "#!/bin/sh\nread line\necho \"$(pwd -P)|$*|$line\"\n").unwrap();
         std::fs::set_permissions(bin.join("srv"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = std::process::Command::new("sh")
+        let (out, _input) = start(&dir, "srv --stdio", tmp.path(), b"hello\n");
+        let want = format!("{}|--stdio|hello\n", dir.canonicalize().unwrap().display());
+        assert_eq!(out, want);
+    }
+
+    /// Run the start script with our end of its input kept open; returns
+    /// what it printed once it ended (within 10 s) and the input.
+    fn start(dir: &std::path::Path, cmd: &str, home: &std::path::Path, send: &[u8]) -> (String, std::process::ChildStdin) {
+        use std::io::{Read, Write};
+        let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(remote_script(&dir.to_string_lossy(), "srv --stdio"))
+            .arg(remote_script(&dir.to_string_lossy(), cmd))
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(send).unwrap();
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        let t = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "start script didn't end");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        (out, input)
+    }
+
+    /// A server that ignores `exit` and the end of its input still goes
+    /// once our side of the connection closes.
+    #[test]
+    fn remote_server_ends_with_its_input() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let pidfile = tmp.path().join("pid");
+        let stubborn = format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 300 </dev/null\n", pidfile.display());
+        std::fs::write(bin.join("stubborn"), stubborn).unwrap();
+        std::fs::set_permissions(bin.join("stubborn"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(remote_script(&tmp.path().to_string_lossy(), "stubborn"))
             .env("HOME", tmp.path())
             .env("PATH", "/usr/bin:/bin")
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
             .unwrap();
-        let want = format!("{}|--stdio\n", dir.canonicalize().unwrap().display());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+        let t = std::time::Instant::now();
+        let pid = loop {
+            if let Some(p) = std::fs::read_to_string(&pidfile).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                break p;
+            }
+            assert!(t.elapsed() < std::time::Duration::from_secs(5), "server didn't start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let alive = |p: i32| rustix::process::test_kill_process(rustix::process::Pid::from_raw(p).unwrap()).is_ok();
+        assert!(alive(pid));
+        // still there while the connection is open
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(alive(pid) && child.try_wait().unwrap().is_none());
+        drop(child.stdin.take());
+        let t = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() || alive(pid) {
+            if t.elapsed() > std::time::Duration::from_secs(8) {
+                // don't leave it behind
+                let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::KILL);
+                panic!("server outlived its connection");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }

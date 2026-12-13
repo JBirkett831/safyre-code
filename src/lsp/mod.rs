@@ -80,7 +80,7 @@ pub fn uri_path(uri: &str) -> Option<String> {
 
 /// Characters into `line` for a column counted in UTF-16 units (past the end:
 /// the end of the line; inside a surrogate pair: before that character).
-pub fn utf16_to_chars(line: &str, col: u64) -> usize {
+fn utf16_to_chars(line: &str, col: u64) -> usize {
     let mut units = 0u64;
     for (n, c) in line.chars().enumerate() {
         units += c.len_utf16() as u64;
@@ -92,24 +92,36 @@ pub fn utf16_to_chars(line: &str, col: u64) -> usize {
 }
 
 /// UTF-16 units for the first `chars` characters of `line`.
-pub fn chars_to_utf16(line: &str, chars: usize) -> u64 {
+fn chars_to_utf16(line: &str, chars: usize) -> u64 {
     line.chars().take(chars).map(|c| c.len_utf16() as u64).sum()
 }
 
-/// Each line's text (without its line break) and its first character's offset.
+/// Each line's text (without its line break) and its first character's
+/// offset. Lines end at `\r\n`, `\r` or `\n`, as for the editor and servers.
 fn lines(text: &str) -> Vec<(&str, usize)> {
     let mut out = Vec::new();
-    let mut at = 0;
-    for l in text.split('\n') {
-        out.push((l.strip_suffix('\r').unwrap_or(l), at));
-        at += l.chars().count() + 1;
+    let (mut from, mut at, mut chars) = (0, 0, 0);
+    let mut it = text.char_indices().peekable();
+    while let Some((b, c)) = it.next() {
+        chars += 1;
+        if c == '\n' || c == '\r' {
+            let mut next = b + 1;
+            if c == '\r' && it.next_if(|(_, n)| *n == '\n').is_some() {
+                chars += 1;
+                next += 1;
+            }
+            out.push((&text[from..b], at));
+            (from, at) = (next, chars);
+        }
     }
+    out.push((&text[from..], at));
     out
 }
 
 /// Server position (`line`, UTF-16 `character`) → character offset in `text`.
 /// Lines past the end land at the end of the text.
-pub fn offset_of(text: &str, pos: &Value) -> usize {
+#[cfg(test)]
+fn offset_of(text: &str, pos: &Value) -> usize {
     offset_in(&lines(text), text, pos)
 }
 
@@ -122,7 +134,9 @@ fn offset_in(lines: &[(&str, usize)], text: &str, pos: &Value) -> usize {
     }
 }
 
-/// Character offset in `text` → server position `{line, character}`.
+/// Character offset in `text` → server position `{line, character}` (an
+/// offset inside a line break: the end of that line). The editor's
+/// questions use this; the answers come back through the same `lines`.
 pub fn position_of(text: &str, offset: usize) -> Value {
     let ls = lines(text);
     let n = ls.iter().rposition(|(_, at)| *at <= offset).unwrap_or(0);
@@ -291,6 +305,21 @@ mod tests {
         assert_eq!(offset_of(text, &pos(2, 2)), 3 + 5 + 2);
         assert_eq!(offset_of(text, &pos(9, 0)), text.chars().count());
         assert_eq!(position_of(text, text.chars().count()), pos(2, 4));
+        // a lone \r ends a line too (as for the editor and the servers)
+        let text = "ab\r🙂🙂c\r\nlast\nx";
+        assert_eq!(offset_of(text, &pos(1, 4)), 3 + 2);
+        assert_eq!(offset_of(text, &pos(2, 2)), 3 + 5 + 2);
+        assert_eq!(offset_of(text, &pos(3, 0)), 13);
+        assert_eq!(position_of(text, 13), pos(3, 0));
+        assert_eq!(position_of(text, 2), pos(0, 2));
+        // inside a \r\n: the end of that line
+        assert_eq!(position_of(text, 7), pos(1, 5));
+        for (n, _) in text.char_indices() {
+            let off = text[..n].chars().count();
+            if !matches!(text[n..].chars().next(), Some('\r' | '\n')) {
+                assert_eq!(offset_of(text, &position_of(text, off)), off, "offset {off}");
+            }
+        }
     }
 
     #[test]
@@ -423,5 +452,38 @@ mod tests {
         let chars: Vec<char> = text.chars().collect();
         let words: Vec<(String, Severity)> = marks.iter().map(|m| (chars[m.start..m.end].iter().collect(), m.severity)).collect();
         assert_eq!(words, [("oops".to_string(), Severity::Error), ("hmm".to_string(), Severity::Warning)]);
+    }
+    /// The stand-in's `--garbage` mode (an impossible length) breaks the
+    /// decoder cleanly: what came before is read, nothing after.
+    #[test]
+    fn fake_garbage_breaks_decoder() {
+        use std::io::{Read, Write};
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake_lsp.py");
+        let Ok(mut child) = std::process::Command::new("python3")
+            .args([script, "--garbage"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            eprintln!("no python3: skipped");
+            return;
+        };
+        let mut input = child.stdin.take().unwrap();
+        for m in [
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": initialize_params("/tmp", None)}),
+            json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+            json!({"jsonrpc": "2.0", "method": "exit"}),
+        ] {
+            input.write_all(&rpc::encode(&m)).unwrap();
+        }
+        drop(input);
+        let mut out = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+        child.wait().unwrap();
+        let mut d = rpc::Decoder::new();
+        let msgs = d.push(&out);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["id"], 0);
+        assert!(d.is_broken());
     }
 }

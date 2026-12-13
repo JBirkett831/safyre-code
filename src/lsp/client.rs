@@ -22,6 +22,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Text changes reach the server this long after typing stops.
@@ -30,6 +32,10 @@ const CHANGE_AFTER: Duration = Duration::from_millis(300);
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 /// A local server still there this long after being told to stop is ended.
 const KILL_AFTER: Duration = Duration::from_secs(2);
+/// A server that ended is started again after this (once).
+const RESTART_AFTER: Duration = Duration::from_secs(3);
+/// While its server can't be reached, look again this often.
+const RECHECK_EVERY: Duration = Duration::from_secs(10);
 /// At most this many suggestions in the popup.
 const MAX_ITEMS: usize = 200;
 const ERROR_RGBA: (f32, f32, f32) = (0.90, 0.25, 0.22);
@@ -65,6 +71,8 @@ struct Inner {
     servers: RefCell<HashMap<String, Rc<Server>>>,
     /// Commands that couldn't start or died twice: not tried again.
     failed: RefCell<BTreeSet<String>>,
+    /// Commands that ended and wait to be started again (their files too).
+    waiting: RefCell<BTreeSet<String>>,
     /// Open files in a language some server could help with.
     docs: RefCell<HashMap<String, Rc<Doc>>>,
     stopped: Cell<bool>,
@@ -83,18 +91,32 @@ struct Doc {
     /// Edited since the server last got the text.
     dirty: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
-    marks: RefCell<Vec<Mark>>,
+    /// The underlines' places move with the text as it is edited.
+    marks: RefCell<Vec<Underline>>,
     /// Hover answer for (version, word start), and the one asked for.
     hover: RefCell<Option<(HoverKey, Option<String>)>>,
     hover_asked: Cell<Option<HoverKey>>,
     provider: RefCell<Option<Provider>>,
-    handlers: RefCell<Vec<(glib::Object, glib::SignalHandlerId)>>,
+    /// The view's tooltip handler while open in a server.
+    tooltip: RefCell<Option<glib::SignalHandlerId>>,
+    /// Text changes, while the tab is open.
+    changes: RefCell<Option<glib::SignalHandlerId>>,
+}
+
+struct Underline {
+    start: gtk::TextMark,
+    end: gtk::TextMark,
+    severity: Severity,
+    message: String,
 }
 
 struct Server {
     cmd: String,
     tx: RefCell<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     pid: i32,
+    /// Set once the process has ended and been reaped: its pid may be
+    /// someone else's now.
+    reaped: Arc<AtomicBool>,
     remote: bool,
     ready: Cell<bool>,
     /// Messages waiting for the server to finish starting.
@@ -148,7 +170,10 @@ impl Server {
             a(None);
         }
         let Some(pid) = rustix::process::Pid::from_raw(self.pid) else { return };
-        let remote = self.remote;
+        let (remote, reaped) = (self.remote, self.reaped.clone());
+        if reaped.load(Ordering::SeqCst) {
+            return;
+        }
         if !remote {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::HUP);
         }
@@ -156,7 +181,9 @@ impl Server {
         let hold = gio::Application::default().map(|a| a.hold());
         glib::timeout_add_local_once(KILL_AFTER, move || {
             let _hold = hold;
-            if remote {
+            if reaped.load(Ordering::SeqCst) {
+                // gone already; the number may be another program's now
+            } else if remote {
                 // ssh normally ends by itself once the server has; only it is
                 // ours to end (the shared connection must stay)
                 if rustix::process::test_kill_process(pid).is_ok() {
@@ -171,10 +198,9 @@ impl Server {
 
 /// `{line, character}` of a place in the buffer.
 fn position(it: &gtk::TextIter) -> Value {
-    let mut start = *it;
-    start.set_line_offset(0);
-    let before = start.buffer().text(&start, it, true);
-    json!({"line": it.line(), "character": before.encode_utf16().count()})
+    let b = it.buffer();
+    let (s, e) = b.bounds();
+    super::position_of(&b.text(&s, &e, true), it.offset() as usize)
 }
 
 fn rgba((r, g, b): (f32, f32, f32)) -> gtk::gdk::RGBA {
@@ -213,6 +239,7 @@ impl Lsp {
                 detect: RefCell::new(Detect::NotYet),
                 servers: RefCell::new(HashMap::new()),
                 failed: RefCell::new(BTreeSet::new()),
+                waiting: RefCell::new(BTreeSet::new()),
                 docs: RefCell::new(HashMap::new()),
                 stopped: Cell::new(false),
             }),
@@ -246,7 +273,7 @@ impl Lsp {
         }
         let docs: Vec<Rc<Doc>> = i.docs.borrow_mut().drain().map(|(_, d)| d).collect();
         for d in docs {
-            Self::detach(&d);
+            Self::forget(&d);
         }
         let servers: Vec<Rc<Server>> = i.servers.borrow_mut().drain().map(|(_, s)| s).collect();
         for s in servers {
@@ -273,7 +300,8 @@ impl Lsp {
     pub fn marks(&self, path: &str) -> Vec<(usize, usize, bool, String)> {
         let docs = self.inner.docs.borrow();
         let Some(d) = docs.get(path) else { return Vec::new() };
-        d.marks.borrow().iter().map(|m| (m.start, m.end, m.severity == Severity::Error, m.message.clone())).collect()
+        let at = |m: &gtk::TextMark| d.buffer.iter_at_mark(m).offset() as usize;
+        d.marks.borrow().iter().map(|m| (at(&m.start), at(&m.end), m.severity == Severity::Error, m.message.clone())).collect()
     }
 
     /// The hover text at a place in a file, as the tooltip would show it
@@ -311,7 +339,8 @@ impl Lsp {
             hover: RefCell::new(None),
             hover_asked: Cell::new(None),
             provider: RefCell::new(None),
-            handlers: RefCell::new(Vec::new()),
+            tooltip: RefCell::new(None),
+            changes: RefCell::new(None),
         });
         let (w, p) = (Rc::downgrade(&self.inner), path.to_string());
         let h = buffer.connect_changed(move |_| {
@@ -319,7 +348,7 @@ impl Lsp {
                 Lsp { inner }.changed(&p);
             }
         });
-        doc.handlers.borrow_mut().push((buffer.upcast(), h));
+        *doc.changes.borrow_mut() = Some(h);
         i.docs.borrow_mut().insert(path.to_string(), doc.clone());
         if let Some(found) = self.detected() {
             self.attach(&doc, &found);
@@ -331,7 +360,7 @@ impl Lsp {
         if let Some(s) = self.server_of(&doc) {
             s.notify("textDocument/didClose", json!({"textDocument": {"uri": doc.uri}}));
         }
-        Self::detach(&doc);
+        Self::forget(&doc);
     }
 
     fn saved(&self, path: &str) {
@@ -441,7 +470,8 @@ impl Lsp {
             return;
         }
         let Some(cmd) = servers::pick(&doc.cands, found).map(String::from) else { return };
-        if i.failed.borrow().contains(&cmd) {
+        // waiting to start again: the file joins it then
+        if i.failed.borrow().contains(&cmd) || i.waiting.borrow().contains(&cmd) {
             return;
         }
         let existing = i.servers.borrow().get(&cmd).cloned();
@@ -513,6 +543,8 @@ impl Lsp {
             // dropping `input` closes the server's stdin
         });
         let (etx, mut erx) = mpsc::unbounded::<Event>();
+        let reaped = Arc::new(AtomicBool::new(false));
+        let done = reaped.clone();
         std::thread::spawn(move || {
             let mut dec = rpc::Decoder::new();
             let mut buf = vec![0u8; 64 * 1024];
@@ -523,16 +555,24 @@ impl Lsp {
                         for m in dec.push(&buf[..n]) {
                             let _ = etx.unbounded_send(Event::Message(m));
                         }
+                        if dec.is_broken() {
+                            // can't read it any more: end it (on a server,
+                            // ending ssh closes its input there)
+                            let _ = child.kill();
+                            break;
+                        }
                     }
                 }
             }
             let _ = child.wait();
+            done.store(true, Ordering::SeqCst);
             let _ = etx.unbounded_send(Event::Gone);
         });
         let server = Rc::new(Server {
             cmd: cmd.to_string(),
             tx: RefCell::new(Some(wtx)),
             pid,
+            reaped,
             remote: i.conn.is_some(),
             ready: Cell::new(false),
             queue: RefCell::new(Vec::new()),
@@ -542,7 +582,9 @@ impl Lsp {
         });
         let (w, sw) = (Rc::downgrade(&self.inner), Rc::downgrade(&server));
         glib::spawn_future_local(async move {
-            while let Some(ev) = erx.next().await {
+            loop {
+                // the reader ending without a word counts as the server ending
+                let ev = erx.next().await.unwrap_or(Event::Gone);
                 let (Some(inner), Some(server)) = (w.upgrade(), sw.upgrade()) else { return };
                 let me = Lsp { inner };
                 match ev {
@@ -557,10 +599,14 @@ impl Lsp {
         // a server on this machine stops by itself if we go away
         let pid = i.conn.is_none().then(std::process::id);
         let params = super::initialize_params(&i.root, pid);
-        let sw = Rc::downgrade(&server);
+        let (w, sw) = (Rc::downgrade(&self.inner), Rc::downgrade(&server));
         server.pending.borrow_mut().insert(0, Box::new(move |r: Option<Value>| {
-            if let (Some(s), Some(_)) = (sw.upgrade(), r) {
-                s.started();
+            let Some(s) = sw.upgrade() else { return };
+            match (r, w.upgrade()) {
+                (Some(_), _) => s.started(),
+                // refused to start: stopped and not tried again
+                (None, Some(inner)) => Lsp { inner }.give_up(&s),
+                (None, None) => {}
             }
         }));
         server.send_now(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params}));
@@ -604,8 +650,9 @@ impl Lsp {
         if doc.server.borrow().is_none() {
             return;
         }
-        // about older text: a newer list follows
-        if params["version"].as_i64().is_some_and(|v| v < doc.version.get()) {
+        // about older text: a newer list follows (edits not sent yet are
+        // sent soon; many servers don't say which version a list is for)
+        if doc.dirty.get() || params["version"].as_i64().is_some_and(|v| v < doc.version.get()) {
             return;
         }
         let (a, b) = doc.buffer.bounds();
@@ -619,43 +666,118 @@ impl Lsp {
         let (a, b) = doc.buffer.bounds();
         doc.buffer.remove_tag(&error, &a, &b);
         doc.buffer.remove_tag(&warning, &a, &b);
-        for m in &marks {
+        for old in doc.marks.borrow_mut().drain(..) {
+            doc.buffer.delete_mark(&old.start);
+            doc.buffer.delete_mark(&old.end);
+        }
+        let mut kept = Vec::new();
+        for m in marks {
             let s = doc.buffer.iter_at_offset(m.start as i32);
             let e = doc.buffer.iter_at_offset(m.end as i32);
             doc.buffer.apply_tag(if m.severity == Severity::Error { &error } else { &warning }, &s, &e);
+            // typing at either edge doesn't widen it (as with the tags)
+            kept.push(Underline {
+                start: doc.buffer.create_mark(None, &s, false),
+                end: doc.buffer.create_mark(None, &e, true),
+                severity: m.severity,
+                message: m.message,
+            });
         }
-        *doc.marks.borrow_mut() = marks;
+        *doc.marks.borrow_mut() = kept;
     }
 
-    /// A server ended. Restarted once; after that its files go without.
+    /// A server ended. Started again once, a little later (not while its
+    /// server can't be reached); after that its files go without.
     fn gone(&self, server: &Rc<Server>) {
         let i = &self.inner;
         let current = i.servers.borrow().get(&server.cmd).is_some_and(|s| Rc::ptr_eq(s, server));
         if !current {
             return;
         }
+        let again = !i.stopped.get() && server.restarts == 0;
+        self.drop_server(server, !again);
+        if again {
+            i.waiting.borrow_mut().insert(server.cmd.clone());
+            self.restart_later(server.cmd.clone(), RESTART_AFTER);
+        }
+    }
+
+    /// A server that won't do: stop it and don't try it again.
+    fn give_up(&self, server: &Rc<Server>) {
+        let current = self.inner.servers.borrow().get(&server.cmd).is_some_and(|s| Rc::ptr_eq(s, server));
+        if current {
+            server.stop();
+            self.drop_server(server, true);
+        }
+    }
+
+    /// Take a server out; its files go back to plain (`fail`: for good).
+    fn drop_server(&self, server: &Rc<Server>, fail: bool) {
+        let i = &self.inner;
         i.servers.borrow_mut().remove(&server.cmd);
         server.tx.borrow_mut().take();
         let pending: Vec<Answer> = server.pending.borrow_mut().drain().map(|(_, a)| a).collect();
         for a in pending {
             a(None);
         }
+        if fail {
+            i.failed.borrow_mut().insert(server.cmd.clone());
+        }
         let docs: Vec<Rc<Doc>> =
             i.docs.borrow().values().filter(|d| d.server.borrow().as_deref() == Some(&server.cmd)).cloned().collect();
-        let again = if i.stopped.get() || server.restarts > 0 { None } else { self.spawn(&server.cmd, server.restarts + 1) };
-        match again {
-            Some(s) => {
-                i.servers.borrow_mut().insert(server.cmd.clone(), s.clone());
-                for d in &docs {
-                    self.open_in(d, &s);
-                }
+        for d in &docs {
+            Self::detach(d);
+        }
+    }
+
+    /// Start `cmd` again after `wait`, once its server answers (a server
+    /// project); its files rejoin it.
+    fn restart_later(&self, cmd: String, wait: Duration) {
+        let w = Rc::downgrade(&self.inner);
+        glib::timeout_add_local_once(wait, move || {
+            let Some(inner) = w.upgrade() else { return };
+            if inner.stopped.get() {
+                return;
             }
-            None => {
-                i.failed.borrow_mut().insert(server.cmd.clone());
-                for d in &docs {
-                    Self::detach(d);
-                }
-            }
+            let Some(conn) = inner.conn.clone() else {
+                Lsp { inner }.revive(&cmd);
+                return;
+            };
+            let w = Rc::downgrade(&inner);
+            crate::servers::background(
+                move || conn.run(":", None).is_ok(),
+                move |up| {
+                    let Some(inner) = w.upgrade() else { return };
+                    if inner.stopped.get() {
+                        return;
+                    }
+                    let me = Lsp { inner };
+                    if up {
+                        me.revive(&cmd);
+                    } else {
+                        // the connection is down: this isn't the server's fault
+                        me.restart_later(cmd, RECHECK_EVERY);
+                    }
+                },
+            );
+        });
+    }
+
+    fn revive(&self, cmd: &str) {
+        let i = &self.inner;
+        i.waiting.borrow_mut().remove(cmd);
+        let Some(s) = self.spawn(cmd, 1) else {
+            i.failed.borrow_mut().insert(cmd.to_string());
+            return;
+        };
+        i.servers.borrow_mut().insert(cmd.to_string(), s);
+        let found = match &*i.detect.borrow() {
+            Detect::Done(f) => f.clone(),
+            _ => return,
+        };
+        let docs: Vec<Rc<Doc>> = i.docs.borrow().values().cloned().collect();
+        for d in docs {
+            self.attach(&d, &found);
         }
     }
 
@@ -687,7 +809,7 @@ impl Lsp {
                 None => false,
             }
         });
-        doc.handlers.borrow_mut().push((doc.view.clone().upcast(), h));
+        *doc.tooltip.borrow_mut() = Some(h);
         let provider = Provider::default();
         let (w, p) = (Rc::downgrade(&self.inner), doc.path.clone());
         *provider.imp().ask.borrow_mut() = Some(Rc::new(move |it: &gtk::TextIter| {
@@ -704,8 +826,8 @@ impl Lsp {
             id.remove();
         }
         doc.server.borrow_mut().take();
-        for (obj, h) in doc.handlers.borrow_mut().drain(..) {
-            obj.disconnect(h);
+        if let Some(h) = doc.tooltip.borrow_mut().take() {
+            doc.view.disconnect(h);
         }
         if let Some(p) = doc.provider.borrow_mut().take() {
             let c = doc.view.completion();
@@ -714,6 +836,14 @@ impl Lsp {
             c.remove_provider(&p);
         }
         Self::underline(doc, Vec::new());
+    }
+
+    /// The tab is gone (or the drop): stop following its text too.
+    fn forget(doc: &Doc) {
+        Self::detach(doc);
+        if let Some(h) = doc.changes.borrow_mut().take() {
+            doc.buffer.disconnect(h);
+        }
     }
 
     /// Ask the server about a place in a file (its text sent first).
@@ -731,10 +861,14 @@ impl Lsp {
     /// What the tooltip says at `it`: the problems there, then the server's
     /// hover text (asked once per word; the tooltip asks again when it comes).
     fn tooltip_text(&self, doc: &Rc<Doc>, it: &gtk::TextIter) -> Option<String> {
-        let off = it.offset() as usize;
+        let off = it.offset();
+        let [error, warning] = tags(&doc.buffer);
         let mut parts: Vec<String> = Vec::new();
         for m in doc.marks.borrow().iter() {
-            if m.start <= off && off < m.end && !m.message.is_empty() && !parts.contains(&m.message) {
+            let tag = if m.severity == Severity::Error { &error } else { &warning };
+            let (s, e) = (doc.buffer.iter_at_mark(&m.start).offset(), doc.buffer.iter_at_mark(&m.end).offset());
+            // where the underline still is (edits move both with the text)
+            if s <= off && off < e && it.has_tag(tag) && !m.message.is_empty() && !parts.contains(&m.message) {
                 parts.push(m.message.clone());
             }
         }
@@ -849,7 +983,7 @@ mod imp {
             let item = p.imp().item.borrow();
             match cell.column() {
                 sourceview5::CompletionColumn::TypedText => cell.set_text(Some(&item.label)),
-                sourceview5::CompletionColumn::After => cell.set_text(Some(&item.detail)),
+                sourceview5::CompletionColumn::Comment => cell.set_text(Some(&item.detail)),
                 _ => cell.set_text(None),
             }
         }

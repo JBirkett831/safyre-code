@@ -12,12 +12,22 @@ Speaks Content-Length framed JSON-RPC on stdin/stdout:
 - exits on `exit` or when stdin closes
 
 FAKE_LSP_LOG=<file> appends one line per message received.
+
+Modes (arguments), for checking how the editor copes:
+  --slow      diagnostics come 1 s late and say no version
+  --garbage   after starting, sends a message with an impossible length
+  --refuse    answers initialize with an error
+  --stubborn  ignores `exit` and the end of its input (keeps running)
 """
 import json
 import os
 import re
 import sys
+import threading
+import time
 
+MODES = set(sys.argv[1:])
+LOCK = threading.Lock()
 LOG = os.environ.get("FAKE_LSP_LOG")
 docs = {}
 
@@ -31,8 +41,9 @@ def log(text):
 def send(msg):
     msg["jsonrpc"] = "2.0"
     body = json.dumps(msg).encode()
-    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
-    sys.stdout.buffer.flush()
+    with LOCK:
+        sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        sys.stdout.buffer.flush()
 
 
 def read():
@@ -63,7 +74,11 @@ def diagnostics(uri):
                 a, b = u16(line[: m.start()]), u16(line[: m.end()])
                 out.append({"range": {"start": {"line": n, "character": a}, "end": {"line": n, "character": b}},
                             "severity": sev, "message": msg, "source": "fake"})
-    send({"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": out}})
+    msg = {"method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": out}}
+    if "--slow" in MODES:
+        threading.Timer(1.0, send, [msg]).start()
+    else:
+        send(msg)
 
 
 def word_at(uri, pos):
@@ -87,14 +102,24 @@ def main():
         msg = read()
         if msg is None:
             log("stdin closed")
+            if "--stubborn" in MODES:
+                while True:
+                    time.sleep(60)
             return
         method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
         log(f"{method or 'reply'} {json.dumps(params.get('textDocument', {}).get('uri')) if method else msg.get('id')}")
         if method == "initialize":
             log(f"processId {params.get('processId')} root {params.get('rootUri')}")
+            if "--refuse" in MODES:
+                send({"id": mid, "error": {"code": -32603, "message": "won't start"}})
+                continue
             send({"id": mid, "result": {"capabilities": {
                 "textDocumentSync": 1, "hoverProvider": True,
                 "completionProvider": {"triggerCharacters": ["."]}}}})
+        elif method == "initialized" and "--garbage" in MODES:
+            with LOCK:
+                sys.stdout.buffer.write(b"Content-Length: 99999999999999999999999\r\n\r\n{")
+                sys.stdout.buffer.flush()
         elif method == "initialized":
             send({"id": "ask-1", "method": "workspace/configuration", "params": {"items": [{"section": "fake"}]}})
             send({"method": "window/showMessage", "params": {"type": 1, "message": "fake server says hi"}})
@@ -120,7 +145,8 @@ def main():
         elif method == "shutdown":
             send({"id": mid, "result": None})
         elif method == "exit":
-            return
+            if "--stubborn" not in MODES:
+                return
         elif mid is not None and method:
             send({"id": mid, "error": {"code": -32601, "message": "not here"}})
 
