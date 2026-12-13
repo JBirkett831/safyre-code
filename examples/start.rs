@@ -14,6 +14,7 @@
 //!   row <name>         open a folder in the server folder picker
 //!   open <path>        what Open folder… does with the chosen folder
 //!   term <text>        type into the sign-in terminal (`\n` for Enter)
+//!   popovers           print whether each open popover is mapped (and its size)
 //!   windows            print the open windows' titles
 //!   start              what starting Safyre Code again does (show the start drop)
 //!   close <title>      close the window whose title starts with this
@@ -69,6 +70,13 @@ fn commands(app: &gtk::Application, shared: &Shared) {
             let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
             match cmd {
                 "shoot" => shoot(&app, &dir, arg),
+                "popovers" => {
+                    for w in all_widgets(&app) {
+                        if let Some(p) = w.downcast_ref::<gtk::Popover>() {
+                            eprintln!("popover mapped={} visible={} size={}x{}", p.is_mapped(), p.is_visible(), p.width(), p.height());
+                        }
+                    }
+                }
                 "click" => click(&app, arg),
                 "bead" => bead(&app, arg),
                 "menu" => {

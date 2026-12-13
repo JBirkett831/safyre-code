@@ -591,6 +591,14 @@ impl AiPanel {
         self.refresh();
     }
 
+    /// Start now if not started yet. For a panel that opens as a bead: it
+    /// never maps, but the AI keeps running while minimized.
+    pub fn start_if_idle(&self) {
+        if self.inner.mode.get() == Mode::Idle {
+            self.start();
+        }
+    }
+
     // ---- inside ----
 
     fn wire(&self) {

@@ -105,6 +105,17 @@ mod imp {
             let mut c = obj.first_child();
             while let Some(child) = c {
                 c = child.next_sibling();
+                // A popover (a menu parented on this) places itself: it is
+                // never hidden here, and it gets its allocation from present().
+                if let Some(pop) = child.downcast_ref::<gtk::Popover>() {
+                    if pop.should_layout() {
+                        pop.present();
+                    }
+                    continue;
+                }
+                if !child.should_layout() {
+                    continue;
+                }
                 let rect = placed.iter().rev().find(|(x, _)| *x == child).map(|(_, r)| *r);
                 let Some(r) = rect.and_then(pixels) else {
                     if child.is_child_visible() {

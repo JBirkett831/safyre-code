@@ -487,6 +487,10 @@ impl ProjectWindow {
         if remote {
             me.inner.runner.reopen();
         }
+        // reopened with the AI minimized: it never maps, yet it keeps running
+        if me.ai_state() == AiState::Minimized {
+            me.inner.ai.iter().for_each(AiPanel::start_if_idle);
+        }
         OPEN.with(|o| o.borrow_mut().push(me.clone()));
         // the caller presents it next: meniscus's number for it
         crate::fit::follow(me.inner.window.upcast_ref(), &place);

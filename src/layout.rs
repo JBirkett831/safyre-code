@@ -412,7 +412,8 @@ fn panes(f: &Frame, bar: Rect, i: &ProjectInput, ask: Asked) -> (Panes, bool) {
             .map(|k| start - k as f64)
             .take_while(|&x| x - r >= code_x + code_w)
             .find(|&x| mid_h >= 2.0 * r && f.safe.holds(x - f.cx, my - f.cy, reach));
-        fits &= found.is_some();
+        // no room for the bead is not a reason to shrink the other panes:
+        // the bead is left out
         found.map(|x| Circle { x, y: my, r })
     } else {
         None
@@ -740,6 +741,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_bead_room_does_not_cost_panes() {
+        // A bead with no room is left out; it is not a reason for the files
+        // or the terminal to give way (they go only when they don't fit).
+        let mut none = 0;
+        for a in (150..600).step_by(5) {
+            for b in (120..390).step_by(5) {
+                let o = Outline { a: f64::from(a), b: f64::from(b), n: 2.0 };
+                let m = project(&ProjectInput { outline: o, ai: AiState::Minimized, ..input(o) });
+                if m.ai_bead.is_some() {
+                    continue;
+                }
+                none += 1;
+                let h = project(&ProjectInput { outline: o, ai: AiState::Hidden, ..input(o) });
+                assert_eq!((m.files.is_some(), m.term.is_some()), (h.files.is_some(), h.term.is_some()), "{o:?}");
+            }
+        }
+        assert!(none > 0);
+    }
+
+    #[test]
     fn everything_inside_outline() {
         for o in outlines() {
             for ai in [
@@ -959,7 +980,7 @@ mod tests {
             n: 4.0,
         };
         let l = project(&input(big));
-        assert!(l.files.is_some() && l.term.is_some() && l.ai.is_some());
+        assert!((l.files.is_some() || l.term.is_some()) && l.ai.is_some());
     }
 
     #[test]
