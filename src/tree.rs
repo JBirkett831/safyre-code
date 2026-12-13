@@ -3,8 +3,10 @@
 //! open folders (closed ones are relisted when next opened) and keeps rows
 //! that are still there, so open folders stay open.
 //!
-//! All listing goes through [`FileTree::list_dir`]: synchronous for now (on a
-//! server it blocks the window for one round trip per folder).
+//! The tree's own listing (opening a folder, its own create/rename/delete)
+//! is synchronous for now: on a server it blocks the window for one round
+//! trip per folder. Outside changes found by the watcher are listed on a
+//! worker thread and handed over with [`FileTree::show_listing`].
 
 use crate::editor::view::EditorTabs;
 use crate::fs::{Entry, ProjectFs};
@@ -210,11 +212,6 @@ impl FileTree {
         &self.inner.root
     }
 
-    /// The one place the tree lists a folder (a worker thread can take it over).
-    fn list_dir(&self, dir: &str) -> anyhow::Result<Vec<Entry>> {
-        Ok(visible(self.inner.fs.list(dir)?, self.inner.show_hidden.is_active()))
-    }
-
     // ---- refreshing ----
 
     /// Relist the project folder and every open folder (closed ones are
@@ -254,9 +251,38 @@ impl FileTree {
         }
     }
 
+    /// Whether [`FileTree::refresh_dir`] would read `dir` now: the project
+    /// folder, or an open folder (others are only marked to list again later).
+    pub fn listed_now(&self, dir: &str) -> bool {
+        let dir = dir.trim_end_matches('/');
+        dir == self.inner.root.trim_end_matches('/')
+            || self.inner.dirs.borrow().get(dir).and_then(Weak::upgrade).is_some_and(|n| n.expanded.get())
+    }
+
+    /// [`FileTree::refresh_dir`] with the listing read elsewhere (a worker
+    /// thread), so a server round trip never blocks the window. `gone`: the
+    /// project folder no longer exists (only looked at when `got` failed).
+    pub fn show_listing(&self, dir: &str, got: anyhow::Result<Vec<Entry>>, gone: bool) {
+        if dir.trim_end_matches('/') == self.inner.root.trim_end_matches('/') {
+            self.show_root(got, || gone);
+            return;
+        }
+        let node = self.inner.dirs.borrow().get(dir.trim_end_matches('/')).and_then(Weak::upgrade);
+        match node {
+            Some(n) if n.expanded.get() => self.show_node(&n, got),
+            Some(n) => n.loaded.set(false),
+            None => {}
+        }
+    }
+
     fn load_root(&self) -> bool {
         let root = self.inner.root.clone();
-        match self.list_dir(&root) {
+        self.show_root(self.inner.fs.list(&root), || matches!(self.inner.fs.stamp(&root), Ok(None)))
+    }
+
+    fn show_root(&self, got: anyhow::Result<Vec<Entry>>, gone: impl FnOnce() -> bool) -> bool {
+        let root = self.inner.root.clone();
+        match got.map(|v| visible(v, self.inner.show_hidden.is_active())) {
             Ok(v) => {
                 self.sync(&self.inner.root_store, &root, v);
                 self.inner.stack.set_visible_child_name("list");
@@ -266,7 +292,7 @@ impl FileTree {
                 if self.inner.stack.visible_child_name().as_deref() != Some("missing") {
                     eprintln!("safyre-code: listing {root}: {e:#}");
                 }
-                let gone = matches!(self.inner.fs.stamp(&root), Ok(None));
+                let gone = gone();
                 self.inner.missing.set_text(if gone { "Folder not found" } else { "Can't show the files right now" });
                 self.inner.root_store.remove_all();
                 self.inner.dirs.borrow_mut().clear();
@@ -277,8 +303,12 @@ impl FileTree {
     }
 
     fn load(&self, node: &Rc<Node>) {
+        self.show_node(node, self.inner.fs.list(&node.path));
+    }
+
+    fn show_node(&self, node: &Rc<Node>, got: anyhow::Result<Vec<Entry>>) {
         let store = node.children.borrow_mut().get_or_insert_with(gio::ListStore::new::<glib::BoxedAnyObject>).clone();
-        let entries = self.list_dir(&node.path).unwrap_or_else(|e| {
+        let entries = got.map(|v| visible(v, self.inner.show_hidden.is_active())).unwrap_or_else(|e| {
             eprintln!("safyre-code: listing {}: {e:#}", node.path);
             Vec::new()
         });

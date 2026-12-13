@@ -11,8 +11,11 @@
 //!   files too). A failure shows *Reconnecting…* and retries after 2, 4, 8 …
 //!   30 s. When ssh needs the owner (sign in, changed server identity) the
 //!   sign-in drop opens once per outage, polling waits for it, and closing it
-//!   leaves *Not connected* with a Sign in… bead instead of reopening. When the
-//!   server answers again the unsaved tabs are saved.
+//!   leaves *Not connected* with a Sign in… bead instead of reopening (the
+//!   rules are [`Link`]). When the server answers again the unsaved tabs are
+//!   saved. Folders to relist are read on the worker thread too.
+//! - A local project whose folder goes away (deleted, moved) switches to
+//!   polling its path: "Folder not found", and the files again if it returns.
 //!
 //! Changes are absolute paths; a folder whose list of entries changed ends in
 //! `/` (as `ProjectFs::changed_since` reports them).
@@ -20,7 +23,7 @@
 use crate::editor::view::EditorTabs;
 use crate::fs::local::LocalFs;
 use crate::fs::remote::RemoteFs;
-use crate::fs::{ProjectFs, SKIP, Stamp};
+use crate::fs::{Entry, ProjectFs, SKIP, Stamp};
 use crate::servers::{needs_sign_in, reconnect_interactive};
 use crate::ssh::{Conn, SshError};
 use crate::tree::{FileTree, parent_of, under};
@@ -138,17 +141,101 @@ fn dir_change(path: &str) -> String {
     if p.ends_with('/') { p.to_string() } else { format!("{p}/") }
 }
 
-// ---- watching ----
+// ---- reconnecting ----
 
 /// How the connection to a server is doing (for the window's header).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
+    #[default]
     Fine,
     /// The server didn't answer: trying again.
     Reconnecting,
     /// ssh needs the owner and the sign-in drop was closed: wait for Sign in….
     SignedOut,
 }
+
+/// What happened to a server project's connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkEvent {
+    /// A check worked.
+    Reached,
+    /// A check failed: can't reach the server.
+    Down,
+    /// A check failed: ssh needs the owner (sign in, changed server identity).
+    NeedsSignIn,
+    /// The owner pressed Sign in….
+    SignInPressed,
+    /// The sign-in drop finished: signed in, or closed by the owner.
+    SignInDone(bool),
+    /// A save got through.
+    Saved,
+}
+
+/// What the window should do after a [`LinkEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinkEffects {
+    pub open_sign_in: bool,
+    /// Save the unsaved tabs now (the server answers again).
+    pub flush: bool,
+    /// Check again now instead of waiting.
+    pub poll_now: bool,
+}
+
+/// The reconnect rules: the sign-in drop opens at most once per outage by
+/// itself, and once the owner closes it only Sign in… opens it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Link {
+    pub status: Status,
+    /// The sign-in drop was offered in this outage.
+    pub asked: bool,
+    /// …and the owner closed it.
+    pub declined: bool,
+    /// It is open now (checks wait for it).
+    pub signing_in: bool,
+}
+
+impl Link {
+    pub fn step(&mut self, ev: LinkEvent) -> LinkEffects {
+        let mut fx = LinkEffects::default();
+        let lost = |l: &Link| if l.declined { Status::SignedOut } else { Status::Reconnecting };
+        match ev {
+            LinkEvent::Reached => {
+                self.asked = false;
+                self.declined = false;
+                if self.status != Status::Fine {
+                    self.status = Status::Fine;
+                    fx.flush = true;
+                }
+            }
+            LinkEvent::Down => self.status = lost(self),
+            LinkEvent::NeedsSignIn if !self.asked && !self.signing_in => fx.open_sign_in = self.open(),
+            LinkEvent::NeedsSignIn => self.status = lost(self),
+            LinkEvent::SignInPressed if !self.signing_in => fx.open_sign_in = self.open(),
+            LinkEvent::SignInPressed => {}
+            LinkEvent::SignInDone(ok) => {
+                self.signing_in = false;
+                if ok {
+                    fx.poll_now = true;
+                } else {
+                    self.declined = true;
+                    self.status = Status::SignedOut;
+                }
+            }
+            LinkEvent::Saved => fx.poll_now = self.status != Status::Fine,
+        }
+        fx
+    }
+
+    fn open(&mut self) -> bool {
+        self.asked = true;
+        self.declined = false;
+        self.signing_in = true;
+        self.status = Status::Reconnecting;
+        true
+    }
+}
+
+// ---- watching ----
 
 /// Where polling asks (both are cheap to make on the worker thread).
 #[derive(Clone)]
@@ -170,16 +257,9 @@ struct Server {
     app: gtk::Application,
     conn: Conn,
     on_status: Box<dyn Fn(Status)>,
-    status: Cell<Status>,
-    /// The sign-in drop was offered in this outage: never again by itself.
-    asked: Cell<bool>,
-    /// …and the owner closed it.
-    declined: Cell<bool>,
-    signing_in: Cell<bool>,
-    /// Poll now instead of finishing the wait (signed in again).
+    link: Cell<Link>,
+    /// Check now instead of finishing the wait.
     poke: Cell<bool>,
-    /// The server answers but the project folder can't be checked (gone).
-    folder_trouble: Cell<bool>,
 }
 
 struct State {
@@ -192,6 +272,8 @@ struct State {
     debounce: RefCell<Debounce>,
     timer: RefCell<Option<glib::SourceId>>,
     poll: RefCell<Option<glib::JoinHandle<()>>>,
+    /// Polling reaches the files but not the project folder (gone).
+    folder_trouble: Cell<bool>,
     server: Option<Server>,
 }
 
@@ -201,11 +283,12 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// A local project: GIO monitors (or polling past [`MAX_MONITORS`] folders).
+    /// A local project: GIO monitors (or polling past [`MAX_MONITORS`]
+    /// folders, or once the project folder itself goes away).
     pub fn local(root: &str, fs: Rc<dyn ProjectFs>, tabs: EditorTabs, tree: FileTree) -> Watcher {
         let st = State::new(root, fs, tabs, tree, None);
         if !st.watch(&st.root.clone()) {
-            st.too_many();
+            st.poll_instead(&format!("more than {MAX_MONITORS} folders"));
         }
         Watcher { st }
     }
@@ -225,22 +308,15 @@ impl Watcher {
             app: app.clone(),
             conn: conn.clone(),
             on_status: Box::new(on_status),
-            status: Cell::new(Status::Fine),
-            asked: Cell::new(false),
-            declined: Cell::new(false),
-            signing_in: Cell::new(false),
+            link: Cell::new(Link::default()),
             poke: Cell::new(false),
-            folder_trouble: Cell::new(false),
         };
         let st = State::new(root, fs, tabs, tree, Some(server));
         // a save getting through means the server is back: check now
         let me = Rc::downgrade(&st);
         st.tabs.connect_saved(move |_| {
-            if let Some(st) = me.upgrade()
-                && let Some(sv) = &st.server
-                && sv.status.get() != Status::Fine
-            {
-                sv.poke.set(true);
+            if let Some(st) = me.upgrade() {
+                st.link(LinkEvent::Saved);
             }
         });
         st.start_polling(Source::Server(conn));
@@ -249,10 +325,11 @@ impl Watcher {
 
     /// Open the sign-in drop again (the header's Sign in… bead).
     pub fn sign_in(&self) {
-        self.st.sign_in();
+        self.st.link(LinkEvent::SignInPressed);
     }
 
-    /// Polling instead of monitors (a huge local project, or a server).
+    /// Polling instead of monitors (a server, a huge local project, or a
+    /// local project whose folder went away).
     pub fn polling(&self) -> bool {
         self.st.poll.borrow().is_some()
     }
@@ -262,12 +339,7 @@ impl Watcher {
     pub fn stop(&self) {
         let st = &self.st;
         st.stopped.set(true);
-        for (_, m) in st.monitors.borrow_mut().drain() {
-            m.cancel();
-        }
-        if let Some(id) = st.timer.borrow_mut().take() {
-            id.remove();
-        }
+        st.drop_monitors();
         if let Some(h) = st.poll.borrow_mut().take() {
             h.abort();
         }
@@ -292,6 +364,7 @@ impl State {
             debounce: RefCell::new(Debounce::new(QUIET, MAX_WAIT)),
             timer: RefCell::new(None),
             poll: RefCell::new(None),
+            folder_trouble: Cell::new(false),
             server,
         })
     }
@@ -351,22 +424,39 @@ impl State {
         });
     }
 
+    fn drop_monitors(&self) {
+        for (_, m) in self.monitors.borrow_mut().drain() {
+            m.cancel();
+        }
+        if let Some(id) = self.timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
     /// A folder appeared (made or moved in): follow it too.
     fn follow(self: &Rc<Self>, path: &str) {
         let name = path.rsplit('/').next().unwrap_or("");
         let is_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
         if is_dir && !SKIP.contains(&name) && under(path, &self.root) && !self.watch(path) {
-            self.too_many();
+            self.poll_instead(&format!("more than {MAX_MONITORS} folders"));
         }
     }
 
     fn event(self: &Rc<Self>, file: &gio::File, other: Option<&gio::File>, ev: gio::FileMonitorEvent) {
         use gio::FileMonitorEvent as E;
-        if self.stopped.get() {
+        if self.stopped.get() || self.poll.borrow().is_some() {
             return;
         }
         let Some(p) = file.path().map(|p| p.to_string_lossy().into_owned()) else { return };
         let o = other.and_then(|f| f.path()).map(|p| p.to_string_lossy().into_owned());
+        let quiet = matches!(ev, E::Changed | E::ChangesDoneHint | E::AttributeChanged);
+        if !quiet && trim_dir(&p) == self.root && !std::fs::metadata(&self.root).is_ok_and(|m| m.is_dir()) {
+            // The project folder itself went (deleted, moved, unmounted). Its
+            // monitors can't see it come back: poll the path instead, which
+            // shows "Folder not found" now and the files again if it returns.
+            self.poll_instead("the project folder went away");
+            return;
+        }
         let mut changes = Vec::new();
         match ev {
             E::Changed | E::ChangesDoneHint | E::AttributeChanged => changes.push(p),
@@ -421,15 +511,11 @@ impl State {
         *self.timer.borrow_mut() = Some(id);
     }
 
-    /// Too many folders for monitors: poll the whole project instead.
-    fn too_many(self: &Rc<Self>) {
-        eprintln!("safyre-code: more than {MAX_MONITORS} folders in {}: checking for changes every 2 s instead", self.root);
-        for (_, m) in self.monitors.borrow_mut().drain() {
-            m.cancel();
-        }
-        if let Some(id) = self.timer.borrow_mut().take() {
-            id.remove();
-        }
+    /// Give up on monitors and poll the whole project every 2 s instead.
+    fn poll_instead(self: &Rc<Self>, why: &str) {
+        eprintln!("safyre-code: {why} in {}: checking for changes every 2 s instead", self.root);
+        self.drop_monitors();
+        self.debounce.borrow_mut().take_due(Instant::now() + MAX_WAIT);
         self.start_polling(Source::Local);
     }
 
@@ -450,26 +536,36 @@ impl State {
     // ---- polling (servers, huge local projects) ----
 
     fn start_polling(self: &Rc<Self>, src: Source) {
-        if self.poll.borrow().is_some() {
+        if self.poll.borrow().is_some() || self.stopped.get() {
             return;
         }
         let h = glib::spawn_future_local(poll_loop(Rc::downgrade(self), self.root.clone(), src));
         *self.poll.borrow_mut() = Some(h);
     }
 
-    /// Relist the folders now; the open files to check, with the stamp each
-    /// tab had (a tab saved or reloaded meanwhile is left alone: its own
-    /// save already compared against the disk).
-    fn plan_checks(&self, changes: &[String]) -> Vec<(String, Option<Stamp>)> {
+    /// What a batch means: the folders the tree reads now (they are listed on
+    /// the worker thread; the others are only marked to list later), and the
+    /// open files to check, with the stamp each tab had. A tab saved or
+    /// reloaded meanwhile is left alone: its own save compared with the disk.
+    fn plan_work(&self, changes: &[String]) -> Work {
         let plan = plan(changes, &self.tabs.paths(), &self.root);
-        for d in &plan.dirs {
-            self.tree.refresh_dir(d);
+        let mut list = Vec::new();
+        for d in plan.dirs {
+            if self.tree.listed_now(&d) {
+                list.push(d);
+            } else {
+                self.tree.refresh_dir(&d); // no reading: marks it for later
+            }
         }
-        plan.tabs.into_iter().map(|p| (p.clone(), self.tabs.loaded_stamp(&p))).collect()
+        let checks = plan.tabs.into_iter().map(|p| (p.clone(), self.tabs.loaded_stamp(&p))).collect();
+        Work { list, checks }
     }
 
-    fn apply_checks(&self, checks: Vec<(String, Option<Stamp>)>, disk: Vec<anyhow::Result<Option<Stamp>>>) {
-        for ((p, before), d) in checks.into_iter().zip(disk) {
+    fn apply_work(&self, work: Work, done: Done) {
+        for (d, (got, gone)) in work.list.iter().zip(done.lists) {
+            self.tree.show_listing(d, got, gone);
+        }
+        for ((p, before), d) in work.checks.into_iter().zip(done.stamps) {
             match d {
                 Ok(d) if self.tabs.loaded_stamp(&p) == before && before.is_some() => self.tabs.external(&p, d),
                 Ok(_) => {}
@@ -478,74 +574,78 @@ impl State {
         }
     }
 
-    fn set_status(&self, s: Status) {
+    /// Feed the reconnect rules; show the status, open the sign-in drop,
+    /// save, or check now as they say.
+    fn link(self: &Rc<Self>, ev: LinkEvent) {
         let Some(sv) = &self.server else { return };
-        if sv.status.replace(s) != s {
-            (sv.on_status)(s);
+        let mut l = sv.link.get();
+        let was = l.status;
+        let fx = l.step(ev);
+        sv.link.set(l);
+        if l.status != was {
+            if l.status == Status::Fine {
+                eprintln!("safyre-code: {} answers again", sv.conn.host());
+            }
+            (sv.on_status)(l.status);
         }
-    }
-
-    /// A poll worked. Was the connection down? Then the unsaved tabs go now.
-    fn reached(&self) {
-        let Some(sv) = &self.server else { return };
-        sv.asked.set(false);
-        sv.declined.set(false);
-        if sv.status.get() != Status::Fine {
-            eprintln!("safyre-code: {} answers again", sv.conn.host());
-            self.set_status(Status::Fine);
+        if fx.poll_now {
+            sv.poke.set(true);
+        }
+        if fx.flush {
             self.tabs.flush_now();
         }
+        if fx.open_sign_in {
+            let me = Rc::downgrade(self);
+            reconnect_interactive(&sv.app, sv.conn.host(), move |ok| {
+                if let Some(st) = me.upgrade() {
+                    st.link(LinkEvent::SignInDone(ok));
+                }
+            });
+        }
     }
 
-    /// A poll failed. Returns changes to act on (the project folder, when the
-    /// server answers but the folder can't be read: it shows as gone).
+    /// A check worked: the server (if any) answers, and the project folder is
+    /// there. Returns an extra change when the folder just came back.
+    fn reached(self: &Rc<Self>) -> Option<String> {
+        self.link(LinkEvent::Reached);
+        self.folder_trouble.replace(false).then(|| format!("{}/", self.root))
+    }
+
+    /// A check failed. Returns changes to act on: the project folder, the
+    /// first time it can't be read while the files are reachable (it then
+    /// shows "Folder not found" and open files "Deleted").
     fn failed(self: &Rc<Self>, e: &anyhow::Error) -> Option<Vec<String>> {
-        let Some(sv) = &self.server else {
-            eprintln!("safyre-code: checking {} for changes: {e:#}", self.root);
-            return None;
+        let folder = match &self.server {
+            None => true,
+            Some(_) => matches!(e.downcast_ref::<SshError>(), Some(SshError::Remote(_))),
         };
-        if let Some(SshError::Remote(_)) = e.downcast_ref::<SshError>() {
+        if folder {
             // the connection is fine: no Reconnecting…
-            self.reached();
-            if !sv.folder_trouble.replace(true) {
+            self.link(LinkEvent::Reached);
+            if !self.folder_trouble.replace(true) {
                 eprintln!("safyre-code: checking {} for changes: {e:#}", self.root);
                 return Some(vec![format!("{}/", self.root)]);
             }
             return None;
         }
-        if sv.status.get() == Status::Fine {
-            eprintln!("safyre-code: lost {}: {e:#}", sv.conn.host());
+        if self.server.as_ref().is_some_and(|sv| sv.link.get().status == Status::Fine) {
+            eprintln!("safyre-code: lost {}: {e:#}", self.server.as_ref().map_or("", |sv| sv.conn.host()));
         }
-        if needs_sign_in(e) && !sv.asked.get() {
-            self.sign_in();
-        } else {
-            self.set_status(if sv.declined.get() { Status::SignedOut } else { Status::Reconnecting });
-        }
+        self.link(if needs_sign_in(e) { LinkEvent::NeedsSignIn } else { LinkEvent::Down });
         None
     }
+}
 
-    /// The sign-in drop (one per host; polling waits while it is open).
-    fn sign_in(self: &Rc<Self>) {
-        let Some(sv) = &self.server else { return };
-        if sv.signing_in.replace(true) {
-            return;
-        }
-        sv.asked.set(true);
-        sv.declined.set(false);
-        self.set_status(Status::Reconnecting);
-        let me = Rc::downgrade(self);
-        reconnect_interactive(&sv.app, sv.conn.host(), move |ok| {
-            let Some(st) = me.upgrade() else { return };
-            let Some(sv) = &st.server else { return };
-            sv.signing_in.set(false);
-            if ok {
-                sv.poke.set(true);
-            } else {
-                sv.declined.set(true);
-                st.set_status(Status::SignedOut);
-            }
-        });
-    }
+/// Folders to list and open files to check on the worker thread.
+struct Work {
+    list: Vec<String>,
+    checks: Vec<(String, Option<Stamp>)>,
+}
+
+/// What the worker thread found, in the same order as [`Work`].
+struct Done {
+    lists: Vec<(anyhow::Result<Vec<Entry>>, bool)>,
+    stamps: Vec<anyhow::Result<Option<Stamp>>>,
 }
 
 fn now_ns() -> i64 {
@@ -555,10 +655,12 @@ fn now_ns() -> i64 {
 /// Ask what changed, act on it, wait; until the window goes (the handle is
 /// aborted, or the state is gone).
 async fn poll_loop(me: Weak<State>, root: String, src: Source) {
-    // first check: the last 2 s by this clock (a server clock that is far
-    // off can only cost changes made in the first moments; after that the
-    // server's own clock is used)
+    // The first check looks back 2 s by this clock; every reply then moves
+    // `since` onto the server's own clock (see `RemoteFs::changed_since`).
+    // The first answer also relists the project folder and checks every open
+    // file, which covers anything missed between opening and now.
     let mut since = Stamp { mtime_ns: now_ns() - 2_000_000_000, size: 0 };
+    let mut first = true;
     let mut failures = 0u32;
     loop {
         let (s, r) = (src.clone(), root.clone());
@@ -573,10 +675,10 @@ async fn poll_loop(me: Weak<State>, root: String, src: Source) {
             Ok((mut changes, now)) => {
                 since = now;
                 failures = 0;
-                if st.server.as_ref().is_some_and(|sv| sv.folder_trouble.replace(false)) {
-                    changes.push(format!("{root}/")); // the folder is back
+                if std::mem::take(&mut first) {
+                    changes.push(format!("{root}/"));
                 }
-                st.reached();
+                changes.extend(st.reached());
                 Some(changes)
             }
             Err(e) => {
@@ -584,27 +686,33 @@ async fn poll_loop(me: Weak<State>, root: String, src: Source) {
                 st.failed(&e)
             }
         };
-        let wait = if failures == 0 { POLL_EVERY } else { backoff(failures) };
-        if let Some(changes) = changes.filter(|c| !c.is_empty()) {
-            let checks = st.plan_checks(&changes);
-            drop(st);
-            if !checks.is_empty() {
-                let (s, paths) = (src.clone(), checks.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>());
-                let disk = gio::spawn_blocking(move || {
-                    let fs = s.fs();
-                    paths.iter().map(|p| fs.stamp(p)).collect::<Vec<_>>()
-                })
-                .await;
-                let Some(st) = me.upgrade() else { return };
-                if st.stopped.get() {
-                    return;
-                }
-                if let Ok(disk) = disk {
-                    st.apply_checks(checks, disk);
-                }
+        // a local check is cheap: a folder put back shows up within 2 s
+        let wait = if failures == 0 || matches!(src, Source::Local) { POLL_EVERY } else { backoff(failures) };
+        let work = changes.filter(|c| !c.is_empty()).map(|c| st.plan_work(&c));
+        drop(st);
+        if let Some(work) = work.filter(|w| !w.list.is_empty() || !w.checks.is_empty()) {
+            let (s, r) = (src.clone(), root.clone());
+            let (dirs, paths): (Vec<String>, Vec<String>) = (work.list.clone(), work.checks.iter().map(|(p, _)| p.clone()).collect());
+            let done = gio::spawn_blocking(move || {
+                let fs = s.fs();
+                let lists = dirs
+                    .iter()
+                    .map(|d| {
+                        let got = fs.list(d);
+                        let gone = got.is_err() && trim_dir(d) == trim_dir(&r) && matches!(fs.stamp(d), Ok(None));
+                        (got, gone)
+                    })
+                    .collect();
+                Done { lists, stamps: paths.iter().map(|p| fs.stamp(p)).collect() }
+            })
+            .await;
+            let Some(st) = me.upgrade() else { return };
+            if st.stopped.get() {
+                return;
             }
-        } else {
-            drop(st);
+            if let Ok(done) = done {
+                st.apply_work(work, done);
+            }
         }
         if !nap(&me, wait).await {
             return;
@@ -626,7 +734,7 @@ async fn nap(me: &Weak<State>, d: Duration) -> bool {
         if sv.is_some_and(|sv| sv.poke.replace(false)) {
             return true;
         }
-        let paused = sv.is_some_and(|sv| sv.signing_in.get());
+        let paused = sv.is_some_and(|sv| sv.link.get().signing_in);
         let now = Instant::now();
         if now >= end && !paused {
             return true;
@@ -679,6 +787,36 @@ mod tests {
         assert_eq!(s, vec![2, 4, 8, 16, 30, 30, 30]);
         assert_eq!(backoff(0).as_secs(), 2);
         assert_eq!(backoff(u32::MAX).as_secs(), 30);
+    }
+
+    #[test]
+    fn sign_in_is_asked_once_per_outage() {
+        use LinkEvent::*;
+        let mut l = Link::default();
+        let open = |l: &mut Link, ev| l.step(ev).open_sign_in;
+        assert!(!open(&mut l, Down));
+        assert_eq!(l.status, Status::Reconnecting);
+        assert!(l.step(Saved).poll_now, "a save got through while down: check now");
+        assert!(open(&mut l, NeedsSignIn), "first time: the drop opens");
+        assert!(!open(&mut l, NeedsSignIn), "already open");
+        assert!(!open(&mut l, SignInPressed), "one at a time");
+        let fx = l.step(SignInDone(false));
+        assert_eq!((l.status, fx.poll_now), (Status::SignedOut, false));
+        // closed by the owner: checks go on, the drop never reopens by itself
+        for ev in [NeedsSignIn, Down, NeedsSignIn, Saved, NeedsSignIn] {
+            assert!(!open(&mut l, ev), "{ev:?}");
+            assert_eq!(l.status, Status::SignedOut, "{ev:?}");
+        }
+        assert!(open(&mut l, SignInPressed), "only Sign in… opens it again");
+        assert_eq!(l.status, Status::Reconnecting);
+        assert!(l.step(SignInDone(true)).poll_now);
+        assert!(!open(&mut l, NeedsSignIn), "same outage: not again by itself");
+        assert_eq!(l.status, Status::Reconnecting);
+        let fx = l.step(Reached);
+        assert_eq!((l.status, fx.flush), (Status::Fine, true));
+        assert!(!l.step(Reached).flush, "only when coming back");
+        assert!(!l.step(Saved).poll_now);
+        assert!(open(&mut l, NeedsSignIn), "a new outage may ask once again");
     }
 
     #[test]

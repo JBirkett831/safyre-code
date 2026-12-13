@@ -152,8 +152,9 @@ pub(crate) fn changed_script(root: &str, since: Stamp) -> String {
     // -mindepth 1: a project root that is itself named build/dist/... is still scanned.
     // find exits 1 for unreadable sub-folders (partial result is fine); anything worse fails.
     // Folders whose entries changed come out with a trailing / (the root too).
+    // -H: a project folder that is a symlink is followed (only the start point).
     framed(&format!(
-        "[ -d {r} ] && [ -r {r} ] && [ -x {r} ] || exit 1; date +%s.%N; find {r} -maxdepth 0 -newermt @{t} -printf '%p/\\0'; find {r} -mindepth 1 \\( -type d \\( {prune} \\) -prune \\) -o -type d -newermt @{t} -printf '%p/\\0' -o -type f -newermt @{t} -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e",
+        "[ -d {r} ] && [ -r {r} ] && [ -x {r} ] || exit 1; date +%s.%N; find -H {r} -maxdepth 0 -newermt @{t} -printf '%p/\\0'; find -H {r} -mindepth 1 \\( -type d \\( {prune} \\) -prune \\) -o -type d -newermt @{t} -printf '%p/\\0' -o -type f -newermt @{t} -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e",
         t = secs_arg(since),
         r = sh(root)
     ))
@@ -244,8 +245,11 @@ impl<R: Runner> ProjectFs for RemoteFs<R> {
             .map(|p| String::from_utf8_lossy(p).into_owned())
             .collect();
         changed.sort();
-        // 1 s back: coarse kernel mtimes can trail the clock; a repeat report is harmless
-        Ok((changed, Stamp { mtime_ns: (now - 1_000_000_000).max(since.mtime_ns), size: 0 }))
+        // Always the server's own clock (never clamped to `since`, which may
+        // come from another clock): a server clock behind ours would otherwise
+        // hide every change. 1 s back: coarse kernel mtimes can trail the
+        // clock; a repeat report is harmless.
+        Ok((changed, Stamp { mtime_ns: now - 1_000_000_000, size: 0 }))
     }
 
     fn stamp(&self, path: &str) -> Result<Option<Stamp>> {
@@ -293,7 +297,7 @@ mod tests {
         assert_eq!(list_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; cd -- '/x' || exit 1; for f in * .[!.]* ..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; if [ -d "$f" ]; then printf 'd\000'; else printf 'f\000'; fi; printf '%s\000' "$f"; done"##);
         assert_eq!(stamp_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; if [ -e "$f" ] || [ -L "$f" ]; then stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f"; fi"##);
         let since = Stamp { mtime_ns: 1_700_000_000_123_456_789, size: 0 };
-        assert_eq!(changed_script("/x", since), r##"printf '%s\n' SAFYRE-BEGIN; [ -d '/x' ] && [ -r '/x' ] && [ -x '/x' ] || exit 1; date +%s.%N; find '/x' -maxdepth 0 -newermt @1700000000.123456789 -printf '%p/\0'; find '/x' -mindepth 1 \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type d -newermt @1700000000.123456789 -printf '%p/\0' -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e"##);
+        assert_eq!(changed_script("/x", since), r##"printf '%s\n' SAFYRE-BEGIN; [ -d '/x' ] && [ -r '/x' ] && [ -x '/x' ] || exit 1; date +%s.%N; find -H '/x' -maxdepth 0 -newermt @1700000000.123456789 -printf '%p/\0'; find -H '/x' -mindepth 1 \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type d -newermt @1700000000.123456789 -printf '%p/\0' -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e"##);
     }
 
     #[test]
@@ -420,6 +424,56 @@ mod tests {
         let (c, _) = fs.changed_since(&r, Stamp { mtime_ns: 0, size: 0 }).unwrap();
         assert_eq!(c, vec![format!("{r}/"), format!("{r}/src/"), format!("{r}/src/a.rs")]);
         assert!(fs.changed_since(&format!("{r}/missing"), Stamp { mtime_ns: 0, size: 0 }).is_err());
+    }
+
+    #[test]
+    fn changed_since_follows_symlinked_root() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("real/src")).unwrap();
+        std::fs::write(t.path().join("real/src/a.rs"), "a").unwrap();
+        std::os::unix::fs::symlink(t.path().join("real"), t.path().join("link")).unwrap();
+        let r = t.path().join("link").to_string_lossy().into_owned();
+        let fs = RemoteFs::with_runner(LocalSh::default());
+        let (c, _) = fs.changed_since(&r, Stamp { mtime_ns: 0, size: 0 }).unwrap();
+        assert_eq!(c, vec![format!("{r}/"), format!("{r}/src/"), format!("{r}/src/a.rs")]);
+    }
+
+    /// A server whose clock is `behind` seconds behind ours.
+    struct Skewed(i64);
+    impl Runner for Skewed {
+        fn run(&self, script: &str, stdin: Option<&[u8]>) -> Result<Output, SshError> {
+            let script = script.replace("date +%s.%N", &format!("echo $(( $(date +%s) - {} )).000000000", self.0));
+            LocalSh::default().run(&script, stdin)
+        }
+    }
+
+    #[test]
+    fn server_clock_behind_ours_still_reports() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        const BEHIND: u64 = 3600;
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let root = r.to_string_lossy().into_owned();
+        let server_now = || SystemTime::now() - Duration::from_secs(BEHIND);
+        let age = |p: &std::path::Path| std::fs::File::open(p).unwrap().set_modified(server_now()).unwrap();
+        std::fs::write(r.join("old.txt"), "o").unwrap();
+        let long_ago = server_now() - Duration::from_secs(30);
+        std::fs::File::open(r.join("old.txt")).unwrap().set_modified(long_ago).unwrap();
+        std::fs::File::open(r).unwrap().set_modified(long_ago).unwrap();
+        let fs = RemoteFs::with_runner(Skewed(BEHIND as i64));
+        // the first `since` comes from our clock
+        let ours = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64 - 2_000_000_000;
+        let (c, since) = fs.changed_since(&root, Stamp { mtime_ns: ours, size: 0 }).unwrap();
+        assert!(c.is_empty(), "{c:?}");
+        // the reply moves `since` onto the server's clock…
+        assert!(since.mtime_ns < ours - 3_000_000_000_000, "{since:?}");
+        // …so a change the server makes now (stamped with its own clock) is seen
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(r.join("new.txt"), "n").unwrap();
+        age(&r.join("new.txt"));
+        age(r);
+        let (c, _) = fs.changed_since(&root, since).unwrap();
+        assert_eq!(c, vec![format!("{root}/"), format!("{root}/new.txt")]);
     }
 
     #[test]

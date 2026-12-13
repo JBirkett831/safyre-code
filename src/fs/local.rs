@@ -81,6 +81,10 @@ impl ProjectFs for LocalFs {
     }
 
     fn changed_since(&self, root: &str, since: Stamp) -> Result<(Vec<String>, Stamp)> {
+        // a missing project folder is an error, not "nothing changed"
+        if !fs::metadata(root).with_context(|| format!("checking {root} for changes"))?.is_dir() {
+            bail!("{root} is not a folder");
+        }
         let mut changed = Vec::new();
         let mut newest = since;
         let mut stack = vec![std::path::PathBuf::from(root)];
@@ -236,5 +240,7 @@ mod tests {
         let (c2, n2) = LocalFs.changed_since(&s(r), newest).unwrap();
         assert!(c2.is_empty());
         assert_eq!(n2, newest);
+        assert!(LocalFs.changed_since(&s(&r.join("gone")), zero).is_err());
+        assert!(LocalFs.changed_since(&s(&r.join("src/a.rs")), zero).is_err());
     }
 }
