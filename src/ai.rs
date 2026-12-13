@@ -61,6 +61,13 @@ pub const TOOLS: [Tool; 6] = [
     Tool { id: "ollama", name: "Ollama", bin: "ollama", install: Some(INSTALL_OLLAMA) },
 ];
 
+/// How long after the terminal last changed the minimized bead keeps pulsing.
+pub const ACTIVE_FOR: Duration = Duration::from_secs(2);
+
+pub fn active(last_change: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_change) < ACTIVE_FOR
+}
+
 pub fn tool(id: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|t| t.id == id)
 }
@@ -338,7 +345,7 @@ struct Inner {
     tool_menu: gtk::MenuButton,
     /// The same menu, in the page that says the tool is missing.
     offer_menu: gtk::MenuButton,
-    /// "−" (Task 4 wires it; hidden until then).
+    /// "−": shrink the panel to a bead.
     minimize: gtk::Button,
     stack: gtk::Stack,
     term: vte4::Terminal,
@@ -425,8 +432,6 @@ impl AiPanel {
         minimize.add_css_class("bead");
         minimize.set_tooltip_text(Some("Make the AI panel small"));
         minimize.update_property(&[gtk::accessible::Property::Label("Make the AI panel small")]);
-        // the − does nothing until the minimized bead exists (Task 4)
-        minimize.set_visible(false);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -486,9 +491,14 @@ impl AiPanel {
         self.inner.term.clone()
     }
 
-    /// The header's − button (hidden until the minimized bead is wired).
+    /// The header's − button.
     pub fn minimize_button(&self) -> gtk::Button {
         self.inner.minimize.clone()
+    }
+
+    /// Call `f` whenever the terminal's text changes (the program printed).
+    pub fn connect_output(&self, f: impl Fn() + 'static) {
+        self.inner.term.connect_contents_changed(move |_| f());
     }
 
     pub fn mode(&self) -> Mode {
@@ -941,6 +951,16 @@ impl AiPanel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_window_two_seconds() {
+        let t = Instant::now();
+        assert!(active(t, t));
+        assert!(active(t, t + Duration::from_millis(1999)));
+        assert!(!active(t, t + Duration::from_secs(2)));
+        // a clock that went backwards isn't activity
+        assert!(active(t + Duration::from_secs(1), t));
+    }
+
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;

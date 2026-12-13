@@ -26,7 +26,7 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Pane sizes and open tabs reach `projects.json` this long after a change.
 const SAVE_AFTER: Duration = Duration::from_millis(800);
@@ -150,6 +150,9 @@ struct Inner {
     tab_label: gtk::Label,
     /// Shown when a shown AI pane has no room.
     ai_bead: gtk::Box,
+    /// When the AI terminal's text last changed (the minimized bead pulses for 2 s after).
+    ai_changed: Cell<Instant>,
+    pulse: RefCell<Option<glib::SourceId>>,
     /// The gaps right of files, left of the AI and above the terminal: drag to resize.
     dividers: [gtk::Box; 3],
     /// The layout last placed, and what it was asked (for drags and the tab name).
@@ -265,8 +268,7 @@ impl ProjectWindow {
         tab_name.append(&tab_x);
         let ai_bead = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         ai_bead.add_css_class("ai-bead");
-        ai_bead.set_tooltip_text(Some("Not enough room for the AI panel. Make the window bigger."));
-        ai_bead.update_property(&[gtk::accessible::Property::Label("AI panel (not enough room)")]);
+        ai_bead.set_focusable(true);
         let dividers = [("col-resize", "files"), ("col-resize", "ai"), ("row-resize", "terminal")].map(|(cursor, what)| {
             let d = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             d.add_css_class("divider");
@@ -386,6 +388,8 @@ impl ProjectWindow {
                 tab_name,
                 tab_label,
                 ai_bead,
+                ai_changed: Cell::new(Instant::now() - ai::ACTIVE_FOR),
+                pulse: RefCell::new(None),
                 dividers,
                 last: RefCell::new(None),
                 last_input: Cell::new(None),
@@ -421,6 +425,32 @@ impl ProjectWindow {
                 inner.tabs.act(Shortcut::CloseTab);
             }
         });
+        if let Some(a) = &me.inner.ai {
+            let w = Rc::downgrade(&me.inner);
+            a.connect_output(move || {
+                if let Some(inner) = w.upgrade() {
+                    inner.ai_changed.set(Instant::now());
+                }
+            });
+            let w = Rc::downgrade(&me.inner);
+            a.minimize_button().connect_clicked(move |_| {
+                if let Some(inner) = w.upgrade() {
+                    ProjectWindow { inner }.set_ai_state(AiState::Minimized);
+                }
+            });
+        }
+        // the bead: click to open the panel again
+        let click = gtk::GestureClick::new();
+        let w = Rc::downgrade(&me.inner);
+        click.connect_released(move |_, _, _, _| {
+            if let Some(inner) = w.upgrade() {
+                let me = ProjectWindow { inner };
+                if me.ai_state() == AiState::Minimized {
+                    me.set_ai_state(AiState::Shown);
+                }
+            }
+        });
+        me.inner.ai_bead.add_controller(click);
         me.wire(&editor_stack);
         me.restore_tabs(project, &root);
         me.watch(app, &root);
@@ -563,7 +593,81 @@ impl ProjectWindow {
         self.inner.panes.borrow().shown[pane as usize]
     }
 
+    /// The AI panel's state now: none here, shown, hidden or a bead.
+    fn ai_state(&self) -> AiState {
+        let i = &self.inner;
+        let p = i.panes.borrow();
+        match (i.layout.has(Pane::Ai) && !i.ai_off.get(), p.shown[Pane::Ai as usize], p.ai_min) {
+            (false, _, _) => AiState::None,
+            (true, true, true) => AiState::Minimized,
+            (true, true, false) => AiState::Shown,
+            (true, false, _) => AiState::Hidden,
+        }
+    }
+
+    /// Put the AI panel in `to`. Only the placing changes: the terminal (its
+    /// session and scrollback) stays where it is.
+    fn set_ai_state(&self, to: AiState) {
+        let from = self.ai_state();
+        if from == to || from == AiState::None {
+            return;
+        }
+        {
+            let mut p = self.inner.panes.borrow_mut();
+            p.shown[Pane::Ai as usize] = to != AiState::Hidden;
+            p.ai_min = to == AiState::Minimized;
+        }
+        self.show_panes();
+        match to {
+            AiState::Shown => self.inner.ai.iter().for_each(AiPanel::focus),
+            AiState::Hidden | AiState::Minimized if from == AiState::Shown => {
+                // the pane that had the keyboard hands it to the editor
+                if let Some(v) = self.inner.tabs.active_view() {
+                    v.grab_focus();
+                }
+            }
+            _ => {}
+        }
+        self.save_soon();
+    }
+
+    /// The bead pulses while the AI printed in the last 2 s; the timer only
+    /// runs while the panel is a bead.
+    fn sync_pulse(&self, minimized: bool) {
+        let i = &self.inner;
+        let tip = if minimized { "AI panel. Click to open it." } else { "Not enough room for the AI panel. Make the window bigger." };
+        i.ai_bead.set_tooltip_text(Some(tip));
+        i.ai_bead.update_property(&[gtk::accessible::Property::Label(if minimized { "AI panel (small). Open it" } else { "AI panel (not enough room)" })]);
+        if !minimized {
+            i.ai_bead.remove_css_class("pulse");
+            if let Some(id) = i.pulse.borrow_mut().take() {
+                id.remove();
+            }
+            return;
+        }
+        if i.pulse.borrow().is_some() {
+            return;
+        }
+        let me = Rc::downgrade(&self.inner);
+        let id = glib::timeout_add_local(PULSE_TICK, move || {
+            let Some(inner) = me.upgrade() else { return glib::ControlFlow::Break };
+            let on = ai::active(inner.ai_changed.get(), Instant::now());
+            // the glow itself breathes in CSS; this only says whether it shows
+            if on {
+                inner.ai_bead.add_css_class("pulse");
+            } else {
+                inner.ai_bead.remove_css_class("pulse");
+            }
+            glib::ControlFlow::Continue
+        });
+        *i.pulse.borrow_mut() = Some(id);
+    }
+
     pub fn toggle(&self, pane: Pane) {
+        if pane == Pane::Ai {
+            self.set_ai_state(super_l(self.ai_state()));
+            return;
+        }
         if !self.inner.layout.has(pane) || (pane == Pane::Ai && self.inner.ai_off.get()) {
             return;
         }
@@ -696,6 +800,9 @@ impl ProjectWindow {
             c.stop();
         }
         self.inner.lsp.stop();
+        if let Some(id) = self.inner.pulse.borrow_mut().take() {
+            id.remove();
+        }
     }
 
     fn show_panes(&self) {
@@ -706,11 +813,8 @@ impl ProjectWindow {
     fn place(&self, w: f64, h: f64, outline: layout::Outline) -> Vec<(gtk::Widget, Rect)> {
         let i = &self.inner;
         let p = i.panes.borrow().clone();
-        let ai = match (i.layout.has(Pane::Ai) && !i.ai_off.get(), p.shown[Pane::Ai as usize]) {
-            (false, _) => AiState::None,
-            (true, true) => AiState::Shown,
-            (true, false) => AiState::Hidden,
-        };
+        let ai = self.ai_state();
+        self.sync_pulse(ai == AiState::Minimized);
         let beads = i.beads.borrow().clone();
         let selected = i.tabs.current().filter(|&n| n < beads.len());
         let input = ProjectInput {
@@ -1073,15 +1177,37 @@ impl ProjectWindow {
 }
 
 /// Height of the tab name under the selected bead.
+/// How often the minimized bead's pulse is looked at.
+const PULSE_TICK: Duration = Duration::from_millis(450);
+
 const NAME_H: f64 = 22.0;
 
 /// The square round a circle.
+/// What Super+L does to the AI panel.
+fn super_l(s: AiState) -> AiState {
+    match s {
+        AiState::Shown => AiState::Hidden,
+        AiState::Hidden | AiState::Minimized => AiState::Shown,
+        AiState::None => AiState::None,
+    }
+}
+
 fn circle(c: &Circle) -> Rect {
     Rect { x: c.x - c.r, y: c.y - c.r, w: 2.0 * c.r, h: 2.0 * c.r }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn super_l_cycle() {
+        use AiState::*;
+        assert_eq!(super_l(Shown), Hidden);
+        assert_eq!(super_l(super_l(Shown)), Shown);
+        assert_eq!(super_l(Minimized), Shown);
+        assert_eq!(super_l(Hidden), Shown);
+        assert_eq!(super_l(None), None);
+    }
+
     use super::*;
 
     #[test]

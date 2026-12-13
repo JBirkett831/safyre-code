@@ -81,6 +81,13 @@ window.safyre-code .ai-bead {
   background: radial-gradient(circle at 35% 30%, #ffffff 0%, #ffffff 18%, #f4ecdc 45%, #e3cfa6 100%);
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.18);
 }
+window.safyre-code .ai-bead { transition: box-shadow 400ms ease, background 400ms ease; }
+@keyframes ai-breathe { from { opacity: 0.55; } to { opacity: 1; } }
+window.safyre-code .ai-bead.pulse {
+  animation: ai-breathe 700ms ease-in-out infinite alternate;
+  background: radial-gradient(circle at 35% 30%, #ffffff 0%, #fff3d0 25%, #f0c25e 70%, #e0a63a 100%);
+  box-shadow: 0 0 0 4px rgba(224, 166, 58, 0.35), 0 0 14px 4px rgba(224, 166, 58, 0.55);
+}
 window.safyre-code .project-dot { color: #e0a63a; }
 window.safyre-code .project-name { font-weight: 600; }
 window.safyre-code .dim, window.safyre-code .placeholder { opacity: 0.55; }
