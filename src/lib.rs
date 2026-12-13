@@ -3,6 +3,7 @@ pub mod claude;
 pub mod conflict;
 pub mod dialog;
 pub mod editor;
+pub mod fit;
 pub mod fs;
 pub mod jump;
 pub mod keys;

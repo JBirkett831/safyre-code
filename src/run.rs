@@ -818,14 +818,15 @@ impl Run {
             i.started.set(Some(std::time::Instant::now()));
         }
         i.state.set(s);
-        let (label, tip) = match s {
-            State::Idle => ("▶ Run", "Run this project. Right-click for more."),
-            State::Checking => ("▶ Starting…", "Starting…"),
-            State::Running => ("▶ Running", "Running. Press to start it again; right-click to stop it or change the command."),
-            State::Installing => ("▶ Installing…", "Installing the helper on the server"),
-            State::Reconnecting => ("▶ Reconnecting…", "Waiting for the server"),
+        // the bar has room for the ▶ only: the state is in the tooltip
+        let tip = match s {
+            State::Idle => "Run this project. Right-click for more.",
+            State::Checking => "Starting…",
+            State::Running => "Running. Press to start it again; right-click to stop it or change the command.",
+            State::Installing => "Installing the helper on the server",
+            State::Reconnecting => "Waiting for the server",
         };
-        i.button.set_label(label);
+        i.button.set_label("▶");
         i.button.set_tooltip_text(Some(tip));
         if s == State::Running {
             i.button.add_css_class("running");

@@ -120,6 +120,7 @@ fn commands(app: &gtk::Application, shared: &Shared) {
                         eprintln!("window {:?} visible={}", w.title(), w.is_visible());
                     }
                 }
+                _ if common::drop_cmd(cmd, arg) => {}
                 _ => eprintln!("unknown command"),
             }
         }

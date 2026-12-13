@@ -266,11 +266,11 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                 "runstate" => {
                     let r = w.runner();
                     eprintln!(
-                        "runstate {:?} cmd {:?} url {:?} label {:?}",
+                        "runstate {:?} cmd {:?} url {:?} tip {:?}",
                         r.state(),
                         r.command(),
                         r.url(),
-                        w.run_button().label()
+                        w.run_button().tooltip_text()
                     );
                 }
                 "runtext" => eprintln!("runtext {:?}", w.runner().terminal().map(|t| screen(&t))),
@@ -392,6 +392,7 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     }
                     None => eprintln!("at nothing open"),
                 },
+                _ if common::drop_cmd(cmd, arg) => {}
                 _ => eprintln!("unknown command"),
             }
         }

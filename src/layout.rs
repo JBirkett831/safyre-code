@@ -501,6 +501,30 @@ pub fn start(w: f64, h: f64, outline: Outline, beads: usize) -> StartLayout {
         }));
         y += row_h + GAP;
     }
+    // Rows that don't fill the space sit in its middle, where the curve
+    // allows (a lower row may be narrower than its beads near the bottom).
+    let block_bottom = y - GAP;
+    if !placed.is_empty() && block_bottom < area_bottom {
+        let rows = |off: f64| {
+            let mut ok = true;
+            let mut row_top = area_top;
+            let mut i = 0;
+            while i < placed.len() {
+                let k = placed[i..].iter().take_while(|c| (c.y - placed[i].y).abs() < 1e-9).count();
+                ok &= f.width(row_top + off, row_top + off + row_h) >= k as f64 * START_PITCH;
+                i += k;
+                row_top += row_h + GAP;
+            }
+            ok
+        };
+        let mut off = ((area_bottom - block_bottom) / 2.0).floor();
+        while off > 0.0 && !rows(off) {
+            off = (off - 4.0).max(0.0);
+        }
+        for c in &mut placed {
+            c.y += off;
+        }
+    }
     StartLayout {
         title,
         search,
@@ -509,6 +533,34 @@ pub fn start(w: f64, h: f64, outline: Outline, beads: usize) -> StartLayout {
         bead_area,
         buttons,
     }
+}
+
+/// The biggest centred rectangle inside the drop (for pages laid out as
+/// plain boxes, e.g. the start drop's server pages).
+pub fn inset(w: f64, h: f64, outline: Outline) -> Rect {
+    let f = Frame::new(&outline, w, h);
+    let mut best = Rect {
+        x: f.cx,
+        y: f.cy,
+        w: 0.0,
+        h: 0.0,
+    };
+    let half = f.safe.b;
+    for k in 1..=64 {
+        let hh = half * f64::from(k) / 64.0;
+        let r = f.band(f.cy - hh, 2.0 * hh, f64::INFINITY);
+        if r.w * r.h > best.w * best.h {
+            best = r;
+        }
+    }
+    best
+}
+
+/// A line `h` high just above `above` (e.g. a status line over the start
+/// drop's buttons), as wide as the curve allows up to `want`.
+pub fn line_above(w: f64, h: f64, outline: Outline, above: Rect, line_h: f64, want: f64) -> Rect {
+    let f = Frame::new(&outline, w, h);
+    f.band((above.y - GAP - line_h).max(f.top()), line_h, want)
 }
 
 #[cfg(test)]
@@ -1006,6 +1058,23 @@ mod tests {
             .max()
             .unwrap();
         assert!(first < widest, "{l:?}");
+    }
+
+    #[test]
+    fn inset_and_status_line_inside() {
+        for o in [
+            Outline::inscribed(760.0, 520.0),
+            Outline { a: 380.0, b: 260.0, n: 4.0 },
+            Outline { a: 380.0, b: 260.0, n: 2.0 },
+        ] {
+            let r = inset(760.0, 520.0, o);
+            assert!(rect_inside(&o, 760.0, 520.0, &r), "{o:?} {r:?}");
+            assert!(r.w > 200.0 && r.h > 150.0, "{o:?} {r:?}");
+            let s = start(760.0, 520.0, o, 3);
+            let l = line_above(760.0, 520.0, o, s.buttons, 24.0, 420.0);
+            assert!(rect_inside(&o, 760.0, 520.0, &l), "{o:?} {l:?}");
+            assert!(l.y + l.h <= s.buttons.y);
+        }
     }
 
     #[test]
