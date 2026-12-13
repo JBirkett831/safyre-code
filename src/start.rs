@@ -74,6 +74,7 @@ pub fn open_project(app: &gtk::Application, shared: &Shared, loc: &Location, fs:
         run_command: None,
         open_tabs: Vec::new(),
         panes: Default::default(),
+        ai: None,
     });
     let w = ProjectWindow::open(app, &project, fs, shared.clone());
     w.present();

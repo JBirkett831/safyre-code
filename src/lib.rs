@@ -1,5 +1,5 @@
 pub mod app;
-pub mod claude;
+pub mod ai;
 pub mod conflict;
 pub mod dialog;
 pub mod editor;

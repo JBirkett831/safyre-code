@@ -729,7 +729,7 @@ impl Run {
             move |c| {
                 let (Some(inner), Some(1)) = (me.upgrade(), c) else { return };
                 let run = Run { inner };
-                let argv = crate::claude::install_tmux_argv(&host, run.inner.conn.as_ref());
+                let argv = crate::ai::install_tmux_argv(&host, run.inner.conn.as_ref());
                 run.spawn(argv, State::Installing);
             },
         );

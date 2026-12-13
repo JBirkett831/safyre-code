@@ -7,14 +7,19 @@ use std::path::{Path, PathBuf};
 pub struct Panes {
     pub files: i32,
     pub terminal: i32,
-    pub claude: i32,
-    /// files, terminal, claude
+    /// The AI panel's width (older builds called it `claude`).
+    #[serde(alias = "claude")]
+    pub ai: i32,
+    /// files, terminal, AI
     pub shown: [bool; 3],
+    /// The AI panel is shrunk to its bead.
+    #[serde(default)]
+    pub ai_min: bool,
 }
 
 impl Default for Panes {
     fn default() -> Self {
-        Panes { files: 220, terminal: 200, claude: 380, shown: [true; 3] }
+        Panes { files: 220, terminal: 200, ai: 380, shown: [true; 3], ai_min: false }
     }
 }
 
@@ -25,6 +30,9 @@ pub struct Project {
     pub run_command: Option<String>,
     pub open_tabs: Vec<String>,
     pub panes: Panes,
+    /// The AI tool chosen for this project (None: the first one found).
+    #[serde(default)]
+    pub ai: Option<crate::ai::AiChoice>,
 }
 
 pub struct Store {
@@ -89,6 +97,7 @@ impl Store {
                 run_command: None,
                 open_tabs: Vec::new(),
                 panes: Panes::default(),
+                ai: None,
             },
         };
         // moved to the end so ties within a second still put the latest touch first
@@ -166,13 +175,13 @@ mod tests {
             assert_eq!(p.panes, Panes::default());
             p.run_command = Some("npm start".into());
             p.open_tabs = vec!["/a/x.rs".into()];
-            p.panes.claude = 500;
+            p.panes.ai = 500;
             p.last_opened = 1;
         }
         let p = s.touch(&loc("/a"));
         assert_eq!(p.run_command.as_deref(), Some("npm start"));
         assert_eq!(p.open_tabs, ["/a/x.rs"]);
-        assert_eq!(p.panes.claude, 500);
+        assert_eq!(p.panes.ai, 500);
         assert!(p.last_opened > 1);
         assert_eq!(s.recent().len(), 1);
         let before = s.recent()[0].last_opened;
@@ -244,5 +253,32 @@ mod tests {
         let p = s.touch(&loc("/gone")).clone();
         assert!(!s.exists(&p, &|_| false));
         assert!(s.exists(&p, &|l| *l == loc("/gone")));
+    }
+
+    #[test]
+    fn old_store_loads() {
+        // a 0.1 build's file: `claude` pane size, no `ai`, no `ai_min`
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("projects.json");
+        std::fs::write(
+            &f,
+            r#"[{"location":{"Local":"/a"},"last_opened":5,"run_command":"npm start","open_tabs":["/a/x.rs"],
+                "panes":{"files":240,"terminal":210,"claude":420,"shown":[true,false,true]}}]"#,
+        )
+        .unwrap();
+        let mut s = Store::load(&f);
+        assert!(!d.path().join("projects.json.bad").exists());
+        let p = s.get_mut(&loc("/a")).unwrap().clone();
+        assert_eq!((p.panes.files, p.panes.terminal, p.panes.ai), (240, 210, 420));
+        assert_eq!(p.panes.shown, [true, false, true]);
+        assert!(!p.panes.ai_min);
+        assert_eq!(p.ai, None);
+        assert_eq!(p.run_command.as_deref(), Some("npm start"));
+        // saved again, the new names are written and read back
+        s.get_mut(&loc("/a")).unwrap().ai = Some(crate::ai::AiChoice::Other { command: "bash".into() });
+        s.save().unwrap();
+        let again = Store::load(&f).recent()[0].clone();
+        assert_eq!(again.ai, Some(crate::ai::AiChoice::Other { command: "bash".into() }));
+        assert_eq!(again.panes.ai, 420);
     }
 }

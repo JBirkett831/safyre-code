@@ -31,10 +31,10 @@ ignore it.
 
 Safyre Code is a code editor for websites, server work and Discord bots. A
 project is a folder on this computer or on a server you reach over SSH. You get
-a file list, tabbed editing with colours, a terminal, a Claude panel (only if
-`claude` is installed here, or on the server), a ▶ Run button and a ⟳ Preview
+a file list, tabbed editing with colours, a terminal, an AI panel (only if
+an AI tool is found here, or on the server; pick which per project), a ▶ Run button and a ⟳ Preview
 window that reloads when you save. Files save by themselves about a second after
-you stop typing. If a file changes outside (say Claude edits it), the changed
+you stop typing. If a file changes outside (say an AI edits it), the changed
 lines glow briefly; if both you and something else changed it, a bar asks which
 version to keep, and nothing is overwritten on its own.
 
@@ -62,7 +62,7 @@ Files are read and written over one shared SSH connection per server, so after
 the first sign-in nothing asks again. Saves are safe (written to a temporary
 file, then swapped in) and keep the file's permissions. ▶ Run and the server's
 Claude run inside `tmux` on the server, in sessions named `safyre-run-<id>` and
-`safyre-claude-<id>`, so they keep going when you close the project window; open
+`safyre-ai-<id>`, so they keep going when you close the project window; open
 the project again and they are still there with their output. Stop ends the Run
 session. A file you can't write shows as read-only.
 

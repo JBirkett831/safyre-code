@@ -175,7 +175,7 @@ window.safyre-code.dark .start-search image { color: #bbb; }
 window.safyre-code .login { padding: 18px 20px 16px 20px; }
 window.safyre-code .login .form-error { min-height: 36px; }
 window.safyre-code vte-terminal.login-term { padding: 8px; border-radius: 12px; }
-/* Terminal tabs and the Claude panel (terminal colours are set in term.rs). */
+/* Terminal tabs and the AI panel (terminal colours are set in term.rs). */
 window.safyre-code vte-terminal.safyre-term { padding: 6px 8px; }
 window.safyre-code notebook.term-tabs > header { background: transparent; border: none; box-shadow: none; }
 window.safyre-code notebook.term-tabs > header tab { min-height: 0; padding: 2px 8px; }
@@ -184,9 +184,9 @@ window.safyre-code notebook.term-tabs button.term-plus { font-size: 16px; paddin
 window.safyre-code.dark notebook.term-tabs > header tab { background: transparent; border-color: transparent; box-shadow: none; }
 window.safyre-code.dark notebook.term-tabs > header tab:checked { background: rgba(255, 255, 255, 0.08); }
 window.safyre-code.dark notebook.term-tabs label, window.safyre-code.dark notebook.term-tabs button { color: #eee; }
-window.safyre-code .claude-offer { padding: 24px; }
-window.safyre-code .claude-row { padding: 6px 8px 4px 10px; }
-window.safyre-code.dark .claude-offer label, window.safyre-code.dark .claude-row label { color: #eee; }
+window.safyre-code .ai-offer { padding: 24px; }
+window.safyre-code .ai-row { padding: 6px 8px 4px 10px; }
+window.safyre-code.dark .ai-offer label, window.safyre-code.dark .ai-row label { color: #eee; }
 /* ▶ Run and ⟳ Preview */
 window.safyre-code .ask-entry { border-radius: 999px; padding: 2px 12px; min-height: 30px; font-family: monospace; }
 window.safyre-code.dark .ask-entry { background: rgba(255, 255, 255, 0.08); color: #eee; }
@@ -228,3 +228,7 @@ window.safyre-code scrollbar slider { margin: 0; border: none; min-width: 6px; m
 window.safyre-code scrollbar.horizontal slider { min-width: 30px; min-height: 6px; }
 window.safyre-code scrollbar trough { margin: 0 2px; }
 window.safyre-code scrollbar.horizontal trough { margin: 2px 0; }
+window.safyre-code .ai-head { padding: 6px 8px 2px 10px; }
+window.safyre-code.dark .ai-head button, window.safyre-code.dark .ai-offer button { color: #eee; }
+window.safyre-code menubutton.bead > button { border-radius: 999px; padding: 3px 14px; min-height: 0; }
+window.safyre-code.dark menubutton.bead > button { background: rgba(255, 255, 255, 0.08); color: #eee; border-color: rgba(255, 255, 255, 0.15); box-shadow: none; }

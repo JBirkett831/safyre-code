@@ -1,10 +1,10 @@
 //! One project drop: a glass bar (● name (host), ▶ Run, ⟳ Preview and the
-//! open files as tab beads), then files | code | Claude above the terminal,
+//! open files as tab beads), then files | code | AI above the terminal,
 //! each placed by `layout::project` inside meniscus's outline. Pane sizes
 //! (dragged on the gaps between panes) and visibility are remembered per
 //! project. Undecorated: meniscus draws the drop (as SafNet's `window.rs`).
 
-use crate::claude::ClaudePanel;
+use crate::ai::{self, AiPanel};
 use crate::editor::view::{CloseState, EditorTabs};
 use crate::fit::Place;
 use crate::fs::ProjectFs;
@@ -43,7 +43,7 @@ pub struct Shared {
 pub enum Pane {
     Files = 0,
     Terminal = 1,
-    Claude = 2,
+    Ai = 2,
 }
 
 // ---- pure helpers ----
@@ -96,12 +96,12 @@ impl Layout {
     }
 }
 
-/// The drop's layout. No `claude` here: no Claude pane and no Super+L.
-pub fn layout(claude: bool) -> Layout {
+/// The drop's layout. No AI tool here (and none chosen): no AI pane and no Super+L.
+pub fn layout(ai: bool) -> Layout {
     let mut l = Layout { panes: vec![Pane::Files, Pane::Terminal], toggles: vec![Shortcut::ToggleFiles, Shortcut::ToggleTerminal] };
-    if claude {
-        l.panes.push(Pane::Claude);
-        l.toggles.push(Shortcut::ToggleClaude);
+    if ai {
+        l.panes.push(Pane::Ai);
+        l.toggles.push(Shortcut::ToggleAi);
     }
     l
 }
@@ -130,8 +130,10 @@ struct Inner {
     search: SearchPanel,
     jump: Jump,
     terminals: Terminals,
-    /// None when there is no `claude` here (no pane, no Super+L).
-    claude: Option<ClaudePanel>,
+    /// None when there is no AI tool here (no pane, no Super+L).
+    ai: Option<AiPanel>,
+    /// The AI panel looked and found nothing (and none chosen): hidden.
+    ai_off: Rc<Cell<bool>>,
     /// Language servers for the tabs (none installed: does nothing).
     lsp: Lsp,
     layout: Layout,
@@ -146,9 +148,9 @@ struct Inner {
     /// The tab in front's name (and its ×), under its bead.
     tab_name: gtk::Box,
     tab_label: gtk::Label,
-    /// Shown when a shown Claude pane has no room.
+    /// Shown when a shown AI pane has no room.
     ai_bead: gtk::Box,
-    /// The gaps right of files, left of Claude and above the terminal: drag to resize.
+    /// The gaps right of files, left of the AI and above the terminal: drag to resize.
     dividers: [gtk::Box; 3],
     /// The layout last placed, and what it was asked (for drags and the tab name).
     last: RefCell<Option<ProjectLayout>>,
@@ -302,23 +304,43 @@ impl ProjectWindow {
         editor.append(&editor_stack);
         // the pane lives as long as the drop: a safe parent for the popover
         let jump = Jump::new(&editor, tabs.clone(), &root, shell);
-        let layout = layout(crate::claude::local_available());
+        let layout = layout(ai::panel_wanted(remote, &ai::local_tools(), project.ai.as_ref()));
         let conn = loc.host().map(Conn::new);
         let terminals = Terminals::new(&loc, conn.clone());
         let lsp = Lsp::new(&loc, conn.clone(), &root, &tabs);
         let terminal = slot("terminal-pane");
         terminal.append(&terminals.widget());
-        let claude = slot("claude-pane");
+        let ai_slot = slot("ai-pane");
         let runner = Run::new(&run, &loc, conn.clone(), fs.clone(), &root, shared.store.clone(), terminals.clone());
         let previewer = PreviewButton::new(&preview, &loc, conn.clone(), fs.clone(), &root, runner.clone(), &tabs);
-        let panel = layout.has(Pane::Claude).then(|| ClaudePanel::new(&loc, conn));
-        if let Some(p) = &panel {
-            claude.append(&p.widget());
-        }
         let place = Place::new(|_, _, _| Vec::new());
         place.add_css_class("drop");
+        let ai_off = Rc::new(Cell::new(false));
+        let panel = layout.has(Pane::Ai).then(|| {
+            let (store, at) = (shared.store.clone(), loc.clone());
+            let remember = move |c: ai::AiChoice| {
+                let mut s = store.borrow_mut();
+                if let Some(p) = s.get_mut(&at) {
+                    p.ai = Some(c);
+                }
+                if let Err(e) = s.save() {
+                    eprintln!("safyre-code: saving the project list: {e:#}");
+                }
+            };
+            let (off, place) = (ai_off.clone(), place.downgrade());
+            let none = move || {
+                off.set(true);
+                if let Some(p) = place.upgrade() {
+                    p.queue_allocate();
+                }
+            };
+            AiPanel::new(&loc, conn, project.ai.clone(), remember, none)
+        });
+        if let Some(p) = &panel {
+            ai_slot.append(&p.widget());
+        }
         let children: [&gtk::Widget; 6] =
-            [bar.upcast_ref(), files.upcast_ref(), editor.upcast_ref(), claude.upcast_ref(), terminal.upcast_ref(), ai_bead.upcast_ref()];
+            [bar.upcast_ref(), files.upcast_ref(), editor.upcast_ref(), ai_slot.upcast_ref(), terminal.upcast_ref(), ai_bead.upcast_ref()];
         for c in children {
             c.set_overflow(gtk::Overflow::Hidden);
             place.add(c);
@@ -352,10 +374,11 @@ impl ProjectWindow {
                 search,
                 jump,
                 terminals,
-                claude: panel,
+                ai: panel,
+                ai_off,
                 lsp,
                 layout,
-                slots: [files, terminal, claude],
+                slots: [files, terminal, ai_slot],
                 editor,
                 place: place.clone(),
                 bar,
@@ -510,9 +533,9 @@ impl ProjectWindow {
         self.inner.terminals.clone()
     }
 
-    /// The Claude panel (None when there is no `claude` here).
-    pub fn claude(&self) -> Option<ClaudePanel> {
-        self.inner.claude.clone()
+    /// The AI panel (None when there is no AI tool here).
+    pub fn ai(&self) -> Option<AiPanel> {
+        self.inner.ai.clone()
     }
 
     /// Language servers for this drop's tabs.
@@ -541,7 +564,7 @@ impl ProjectWindow {
     }
 
     pub fn toggle(&self, pane: Pane) {
-        if !self.inner.layout.has(pane) {
+        if !self.inner.layout.has(pane) || (pane == Pane::Ai && self.inner.ai_off.get()) {
             return;
         }
         let show = !self.shown(pane);
@@ -550,10 +573,10 @@ impl ProjectWindow {
         let had_focus = GtkWindowExt::focus(&self.inner.window).is_some_and(|f| f.is_ancestor(slot));
         self.show_panes();
         if show {
-            // a terminal or Claude shown by key gets the keyboard
+            // a terminal or the AI shown by key gets the keyboard
             match pane {
                 Pane::Terminal => self.inner.terminals.focus(),
-                Pane::Claude => self.inner.claude.iter().for_each(ClaudePanel::focus),
+                Pane::Ai => self.inner.ai.iter().for_each(AiPanel::focus),
                 Pane::Files => {}
             }
         } else if had_focus && let Some(v) = self.inner.tabs.active_view() {
@@ -570,7 +593,7 @@ impl ProjectWindow {
             let mut p = self.inner.panes.borrow_mut();
             match pane {
                 Pane::Files => p.files = px,
-                Pane::Claude => p.claude = px,
+                Pane::Ai => p.ai = px,
                 Pane::Terminal => p.terminal = px,
             }
         }
@@ -587,7 +610,7 @@ impl ProjectWindow {
     pub fn key(&self, key: &str, mods: Mods) -> bool {
         let focus = GtkWindowExt::focus(&self.inner.window);
         let in_terminal = focus.is_some_and(|f| {
-            f.is_ancestor(&self.inner.slots[Pane::Terminal as usize]) || f.is_ancestor(&self.inner.slots[Pane::Claude as usize])
+            f.is_ancestor(&self.inner.slots[Pane::Terminal as usize]) || f.is_ancestor(&self.inner.slots[Pane::Ai as usize])
         });
         if let Some(e) = keys::text_edit(key, mods) {
             if !in_terminal {
@@ -600,15 +623,15 @@ impl ProjectWindow {
             }
         }
         match keys::route(in_terminal, key, mods) {
-            // a pane this drop doesn't have (no Claude here): the key isn't ours
-            Some(s @ (Shortcut::ToggleFiles | Shortcut::ToggleTerminal | Shortcut::ToggleClaude))
+            // a pane this drop doesn't have (no AI here): the key isn't ours
+            Some(s @ (Shortcut::ToggleFiles | Shortcut::ToggleTerminal | Shortcut::ToggleAi))
                 if !self.inner.layout.toggles.contains(&s) =>
             {
                 return false;
             }
             Some(Shortcut::ToggleFiles) => self.toggle(Pane::Files),
             Some(Shortcut::ToggleTerminal) => self.toggle(Pane::Terminal),
-            Some(Shortcut::ToggleClaude) => self.toggle(Pane::Claude),
+            Some(Shortcut::ToggleAi) => self.toggle(Pane::Ai),
             Some(Shortcut::FileJump) => self.inner.jump.toggle(),
             Some(Shortcut::ProjectSearch) => self.project_search(),
             None => return false,
@@ -660,7 +683,7 @@ impl ProjectWindow {
     }
 
     /// The drop is going: stop following changes, end the terminals, Run
-    /// (here; a server's keeps going), the preview, Claude and the language
+    /// (here; a server's keeps going), the preview, the AI and the language
     /// servers.
     fn stop_watching(&self) {
         if let Some(w) = self.inner.watcher.borrow_mut().take() {
@@ -669,7 +692,7 @@ impl ProjectWindow {
         self.inner.terminals.stop();
         self.inner.runner.close();
         self.inner.previewer.stop();
-        if let Some(c) = &self.inner.claude {
+        if let Some(c) = &self.inner.ai {
             c.stop();
         }
         self.inner.lsp.stop();
@@ -683,7 +706,7 @@ impl ProjectWindow {
     fn place(&self, w: f64, h: f64, outline: layout::Outline) -> Vec<(gtk::Widget, Rect)> {
         let i = &self.inner;
         let p = i.panes.borrow().clone();
-        let ai = match (i.layout.has(Pane::Claude), p.shown[Pane::Claude as usize]) {
+        let ai = match (i.layout.has(Pane::Ai) && !i.ai_off.get(), p.shown[Pane::Ai as usize]) {
             (false, _) => AiState::None,
             (true, true) => AiState::Shown,
             (true, false) => AiState::Hidden,
@@ -695,7 +718,7 @@ impl ProjectWindow {
             h,
             outline,
             files_w: f64::from(p.files),
-            ai_w: f64::from(p.claude),
+            ai_w: f64::from(p.ai),
             term_h: f64::from(p.terminal),
             files: p.shown[Pane::Files as usize],
             ai,
@@ -706,7 +729,7 @@ impl ProjectWindow {
         let l = layout::project(&input);
         i.last_input.set(Some(input));
         let mut out: Vec<(gtk::Widget, Rect)> = vec![(i.bar.clone().upcast(), l.bar), (i.editor.clone().upcast(), l.code)];
-        let panes = [(Pane::Files, l.files), (Pane::Terminal, l.term), (Pane::Claude, l.ai)];
+        let panes = [(Pane::Files, l.files), (Pane::Terminal, l.term), (Pane::Ai, l.ai)];
         for (pane, r) in panes {
             if let Some(r) = r {
                 out.push((i.slots[pane as usize].clone().upcast(), r));
@@ -821,7 +844,7 @@ impl ProjectWindow {
                 if hit(df) {
                     l.files.map(|r| (Pane::Files, r.w))
                 } else if hit(da) {
-                    l.ai.map(|r| (Pane::Claude, r.w))
+                    l.ai.map(|r| (Pane::Ai, r.w))
                 } else if hit(dt) {
                     l.term.map(|r| (Pane::Terminal, r.h))
                 } else {
@@ -841,7 +864,7 @@ impl ProjectWindow {
             let Some((pane, start)) = inner.dragging.get() else { return };
             let (size, min) = match pane {
                 Pane::Files => (start + dx, layout::MIN_FILES_W),
-                Pane::Claude => (start - dx, layout::MIN_AI_W),
+                Pane::Ai => (start - dx, layout::MIN_AI_W),
                 Pane::Terminal => (start - dy, layout::MIN_TERM_H),
             };
             let mut size = size.clamp(min, 4000.0);
@@ -849,13 +872,13 @@ impl ProjectWindow {
             if let Some(mut inp) = inner.last_input.get() {
                 match pane {
                     Pane::Files => inp.files_w = size,
-                    Pane::Claude => inp.ai_w = size,
+                    Pane::Ai => inp.ai_w = size,
                     Pane::Terminal => inp.term_h = size,
                 }
                 let l = layout::project(&inp);
                 let shown = match pane {
                     Pane::Files => l.files.map(|r| r.w),
-                    Pane::Claude => l.ai.map(|r| r.w),
+                    Pane::Ai => l.ai.map(|r| r.w),
                     Pane::Terminal => l.term.map(|r| r.h),
                 };
                 size = shown.unwrap_or(size);
@@ -865,7 +888,7 @@ impl ProjectWindow {
                 let mut p = inner.panes.borrow_mut();
                 match pane {
                     Pane::Files => p.files = px,
-                    Pane::Claude => p.claude = px,
+                    Pane::Ai => p.ai = px,
                     Pane::Terminal => p.terminal = px,
                 }
             }
@@ -1075,15 +1098,15 @@ mod tests {
     }
 
     #[test]
-    fn no_local_claude_hides_panel() {
+    fn no_ai_tool_hides_panel() {
         let l = layout(false);
         assert_eq!(l.panes, [Pane::Files, Pane::Terminal]);
         assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal]);
-        assert!(!l.has(Pane::Claude));
+        assert!(!l.has(Pane::Ai));
         let l = layout(true);
-        assert_eq!(l.panes, [Pane::Files, Pane::Terminal, Pane::Claude]);
-        assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal, Shortcut::ToggleClaude]);
-        assert!(l.has(Pane::Claude));
+        assert_eq!(l.panes, [Pane::Files, Pane::Terminal, Pane::Ai]);
+        assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal, Shortcut::ToggleAi]);
+        assert!(l.has(Pane::Ai));
     }
 
     #[test]
