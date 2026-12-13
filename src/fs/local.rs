@@ -1,7 +1,7 @@
-use super::{classify::classify, Entry, Loaded, ProjectFs, Stamp, SKIP};
+use super::{classify::{classify, HUGE}, Entry, Kind, Loaded, ProjectFs, Stamp, SKIP};
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
@@ -30,13 +30,21 @@ impl ProjectFs for LocalFs {
     }
 
     fn read(&self, path: &str) -> Result<Loaded> {
-        let bytes = fs::read(path).with_context(|| format!("reading {path}"))?;
-        let m = fs::metadata(path)?;
-        Ok(classify(&bytes, stamp_of(&m)))
+        let file = fs::File::open(path).with_context(|| format!("reading {path}"))?;
+        // stamp from the handle, before reading: never newer than the text we hold
+        let stamp = stamp_of(&file.metadata()?);
+        if stamp.size > HUGE {
+            return Ok(Loaded { text: String::new(), kind: Kind::Huge, stamp });
+        }
+        let mut bytes = Vec::new();
+        file.take(HUGE + 1).read_to_end(&mut bytes).with_context(|| format!("reading {path}"))?;
+        Ok(classify(&bytes, stamp))
     }
 
     fn write(&self, path: &str, bytes: &[u8]) -> Result<Stamp> {
-        let p = Path::new(path);
+        // write through a symlink to the real file, so the link survives
+        let real = fs::canonicalize(path).ok();
+        let p = real.as_deref().unwrap_or(Path::new(path));
         let dir = p.parent().context("path has no folder")?;
         let existing = fs::metadata(p).ok();
         let mut tmp = tempfile::Builder::new()
@@ -60,14 +68,14 @@ impl ProjectFs for LocalFs {
     }
 
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        if Path::new(to).exists() {
+        if fs::symlink_metadata(to).is_ok() {
             bail!("{to} already exists");
         }
         fs::rename(from, to).with_context(|| format!("renaming {from}"))
     }
 
     fn remove(&self, path: &str) -> Result<()> {
-        let out = Command::new("gio").arg("trash").arg("--").arg(path).output()?;
+        let out = Command::new("gio").arg("trash").arg("--").arg(path).output().context("running gio trash")?;
         if !out.status.success() {
             bail!("couldn't move to trash: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -124,7 +132,6 @@ fn umask() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::Kind;
 
     fn s(p: &Path) -> String {
         p.to_string_lossy().into_owned()
@@ -179,6 +186,28 @@ mod tests {
         fs::write(&f, b"plain").unwrap();
         let l = LocalFs.read(&s(&f)).unwrap();
         assert_eq!((l.kind, l.text.as_str()), (Kind::Text, "plain"));
+    }
+
+    #[test]
+    fn huge_file_is_not_loaded() {
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("big.log");
+        fs::File::create(&f).unwrap().set_len(2 * 1024 * 1024 * 1024).unwrap();
+        let l = LocalFs.read(&s(&f)).unwrap();
+        assert_eq!((l.kind, l.text.as_str()), (Kind::Huge, ""));
+        assert_eq!(l.stamp.size, 2 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn write_through_symlink_keeps_link() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real.txt");
+        let link = t.path().join("link.txt");
+        fs::write(&real, "a").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        LocalFs.write(&s(&link), b"b").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "b");
     }
 
     #[test]
