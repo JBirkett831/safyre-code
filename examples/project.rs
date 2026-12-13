@@ -39,6 +39,13 @@
 //!   findstatus            print the search status line, the replace note and whether it shows
 //!   jump | jumpq <text> | jumpenter | jumpshown   Ctrl+P box: open/close, type, Enter, print rows
 //!   at                    print the tab in front and its cursor line / selection
+//!   lsp                   print the running language servers and the front tab's underlines
+//!   cursor <line> <col>   put the cursor there (0-based)
+//!   tip <line> <col>      print the hover text there (asks the server the first time) and
+//!                         show it in a stand-in tooltip for shots (real tooltips need a pointer)
+//!   tipclose              hide the stand-in tooltip
+//!   complete              open the suggestions popup at the cursor
+//!   tags <line>           print which underline tags cover each character of that line
 
 mod common;
 
@@ -52,6 +59,7 @@ use safyre_code::location::Location;
 use safyre_code::projects::Store;
 use safyre_code::recovery::Recovery;
 use safyre_code::window::{Pane, ProjectWindow, Shared};
+use sourceview5::prelude::*;
 use vte4::prelude::*;
 use webkit6::prelude::*;
 use std::cell::RefCell;
@@ -92,6 +100,20 @@ fn main() -> glib::ExitCode {
         w.present();
     });
     app.run_with_args(&["project"])
+}
+
+thread_local! {
+    /// The stand-in tooltip shown by `tip`.
+    static TIP: RefCell<Option<gtk::Popover>> = const { RefCell::new(None) };
+}
+
+/// "<line> <col>" (0-based, chars) in the tab in front.
+fn place(w: &ProjectWindow, arg: &str) -> Option<gtk::TextIter> {
+    let (l, c) = arg.split_once(' ')?;
+    let v = w.tabs().active_view()?;
+    let mut it = v.buffer().iter_at_line(l.parse().ok()?)?;
+    it.set_line_offset(c.parse().ok()?);
+    Some(it)
 }
 
 fn commands(app: &gtk::Application, w: &ProjectWindow) {
@@ -268,6 +290,63 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                 "jumpq" => w.jump().set_query(arg),
                 "jumpenter" => w.jump().press_enter(),
                 "jumpshown" => eprintln!("jumpshown open {} {:?}", w.jump().is_open(), w.jump().shown()),
+                "lsp" => {
+                    let l = w.lsp();
+                    let running: Vec<(String, Option<i32>)> = l.running().into_iter().map(|c| (c.clone(), l.pid(&c))).collect();
+                    let marks = w.tabs().active_path().map(|p| l.marks(&p)).unwrap_or_default();
+                    eprintln!("lsp running {running:?} marks {marks:?}");
+                }
+                "cursor" => {
+                    if let Some(it) = place(&w, arg) {
+                        it.buffer().place_cursor(&it);
+                    }
+                }
+                "tip" => {
+                    let (Some(it), Some(v), Some(p)) = (place(&w, arg), w.tabs().active_view(), w.tabs().active_path()) else { continue };
+                    let text = w.lsp().tooltip_at(&p, &it);
+                    eprintln!("tip {text:?}");
+                    TIP.with(|t| {
+                        if let Some(old) = t.borrow_mut().take() {
+                            old.unparent();
+                        }
+                        let Some(text) = text else { return };
+                        let rect = v.iter_location(&it);
+                        let (x, y) = v.buffer_to_window_coords(gtk::TextWindowType::Widget, rect.x(), rect.y());
+                        let label = gtk::Label::new(Some(&text));
+                        let pop = gtk::Popover::builder().child(&label).autohide(false).has_arrow(false).position(gtk::PositionType::Bottom).build();
+                        pop.add_css_class("tooltip");
+                        pop.set_parent(&v);
+                        pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x, y, rect.width().max(1), rect.height())));
+                        pop.popup();
+                        *t.borrow_mut() = Some(pop);
+                    });
+                }
+                "tipclose" => TIP.with(|t| {
+                    if let Some(old) = t.borrow_mut().take() {
+                        old.unparent();
+                    }
+                }),
+                "complete" => {
+                    if let Some(v) = w.tabs().active_view() {
+                        v.completion().show();
+                    }
+                }
+                "tags" => {
+                    let (Some(v), Ok(line)) = (w.tabs().active_view(), arg.parse::<i32>()) else { continue };
+                    let b = v.buffer();
+                    let Some(mut it) = b.iter_at_line(line) else { continue };
+                    let mut out = String::new();
+                    while !it.ends_line() {
+                        let names: Vec<String> = it.tags().iter().filter_map(|t| t.name()).map(|n| n.to_string()).filter(|n| n == "error" || n == "warning").collect();
+                        out.push(match names.first().map(String::as_str) {
+                            Some("error") => 'E',
+                            Some(_) => 'W',
+                            None => '.',
+                        });
+                        it.forward_char();
+                    }
+                    eprintln!("tags {line} {out}");
+                }
                 "at" => match w.tabs().active_view() {
                     Some(v) => {
                         let b = v.buffer();

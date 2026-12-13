@@ -17,3 +17,16 @@ startup, which is added to the StyleSchemeManager search path.
 ## Build
 
     CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build
+
+## Language servers (optional)
+
+If one of these is installed (here, or on the server for a server project),
+Safyre Code starts it for the project and shows errors/warnings, hover text and
+suggestions: `typescript-language-server` (JS/TS), `pylsp` or
+`pyright-langserver` (Python), `vscode-{html,css,json}-language-server`.
+None installed: nothing is shown.
+
+For checks without a real server, debug builds honour
+`SAFYRE_CODE_LSP_OVERRIDE="python3 tests/fixtures/fake_lsp.py"` (a stand-in
+server that flags `oops` as an error and `hmm` as a warning). Release builds
+ignore it.

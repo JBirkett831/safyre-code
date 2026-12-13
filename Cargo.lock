@@ -632,6 +632,8 @@ name = "safyre-code"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-channel",
+ "futures-util",
  "gtk4",
  "regex",
  "rustix",

@@ -9,6 +9,7 @@ use crate::fs::ProjectFs;
 use crate::jump::Jump;
 use crate::keys::{self, Mods, Shortcut};
 use crate::location::Location;
+use crate::lsp::Lsp;
 use crate::preview::PreviewButton;
 use crate::projects::{Panes, Project, Store};
 use crate::recovery::Recovery;
@@ -139,6 +140,8 @@ struct Inner {
     terminals: Terminals,
     /// None when there is no `claude` here (no pane, no Super+L).
     claude: Option<ClaudePanel>,
+    /// Language servers for the tabs (none installed: does nothing).
+    lsp: Lsp,
     layout: Layout,
     slots: [gtk::Box; 3],
     /// files | rest, editor | Claude, top | terminal
@@ -255,6 +258,7 @@ impl ProjectWindow {
         let layout = layout(crate::claude::local_available());
         let conn = loc.host().map(Conn::new);
         let terminals = Terminals::new(&loc, conn.clone());
+        let lsp = Lsp::new(&loc, conn.clone(), &root, &tabs);
         let terminal = slot("terminal-pane");
         terminal.append(&terminals.widget());
         let claude = slot("claude-pane");
@@ -299,6 +303,7 @@ impl ProjectWindow {
                 jump,
                 terminals,
                 claude: panel,
+                lsp,
                 layout,
                 slots: [files, terminal, claude],
                 side,
@@ -442,6 +447,11 @@ impl ProjectWindow {
         self.inner.claude.clone()
     }
 
+    /// Language servers for this drop's tabs.
+    pub fn lsp(&self) -> Lsp {
+        self.inner.lsp.clone()
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.inner.layout
     }
@@ -570,7 +580,8 @@ impl ProjectWindow {
     }
 
     /// The drop is going: stop following changes, end the terminals, Run
-    /// (here; a server's keeps going), the preview and Claude.
+    /// (here; a server's keeps going), the preview, Claude and the language
+    /// servers.
     fn stop_watching(&self) {
         if let Some(w) = self.inner.watcher.borrow_mut().take() {
             w.stop();
@@ -581,6 +592,7 @@ impl ProjectWindow {
         if let Some(c) = &self.inner.claude {
             c.stop();
         }
+        self.inner.lsp.stop();
     }
 
     fn show_panes(&self) {

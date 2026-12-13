@@ -7,6 +7,7 @@ pub mod fs;
 pub mod jump;
 pub mod keys;
 pub mod location;
+pub mod lsp;
 pub mod projects;
 pub mod preview;
 pub mod recovery;

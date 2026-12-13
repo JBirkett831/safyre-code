@@ -27,6 +27,7 @@ const GLOW_STEP: Duration = Duration::from_millis(50);
 const GLOW_ALPHA: f32 = 0.45;
 
 type SavedFn = Rc<dyn Fn(&str)>;
+type OpenedFn = Rc<dyn Fn(&str, &sourceview5::View)>;
 
 /// What closing all tabs would leave behind (see [`EditorTabs::prepare_close`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -50,6 +51,9 @@ struct Inner {
     loc: Location,
     tabs: RefCell<Vec<Rc<Tab>>>,
     on_saved: RefCell<Vec<SavedFn>>,
+    /// Tab opened (path, its view) / closed (path): language servers.
+    on_opened: RefCell<Vec<OpenedFn>>,
+    on_closed: RefCell<Vec<SavedFn>>,
     /// A tab is being closed: its page removal is not a tab switch.
     closing: Cell<bool>,
 }
@@ -90,7 +94,7 @@ impl EditorTabs {
         let notebook = gtk::Notebook::builder().scrollable(true).show_border(false).hexpand(true).vexpand(true).build();
         notebook.add_css_class("editor-tabs");
         let me = EditorTabs {
-            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), closing: Cell::new(false) }),
+            inner: Rc::new(Inner { notebook, fs, rec, loc, tabs: RefCell::new(Vec::new()), on_saved: RefCell::new(Vec::new()), on_opened: RefCell::new(Vec::new()), on_closed: RefCell::new(Vec::new()), closing: Cell::new(false) }),
         };
         // autosave on tab switch
         let weak = Rc::downgrade(&me.inner);
@@ -257,6 +261,16 @@ impl EditorTabs {
     /// Called after a real save lands, with the path (preview reload, language servers).
     pub fn connect_saved(&self, f: impl Fn(&str) + 'static) {
         self.inner.on_saved.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Called after a tab is added (its text is in), with its path and view.
+    pub fn connect_opened(&self, f: impl Fn(&str, &sourceview5::View) + 'static) {
+        self.inner.on_opened.borrow_mut().push(Rc::new(f));
+    }
+
+    /// Called after a tab is closed, with its path.
+    pub fn connect_closed(&self, f: impl Fn(&str) + 'static) {
+        self.inner.on_closed.borrow_mut().push(Rc::new(f));
     }
 
     // ---- saving ----
@@ -439,6 +453,10 @@ impl EditorTabs {
             self.inner.notebook.remove_page(Some(n));
             self.inner.closing.set(false);
         }
+        let cbs = self.inner.on_closed.borrow().clone();
+        for f in cbs {
+            f(path);
+        }
         true
     }
 
@@ -586,6 +604,10 @@ impl EditorTabs {
         self.inner.tabs.borrow_mut().push(tab.clone());
         self.inner.notebook.append_page(&tab.page, Some(&tab.title));
         self.inner.notebook.set_tab_reorderable(&tab.page, true);
+        let cbs = self.inner.on_opened.borrow().clone();
+        for f in cbs {
+            f(&path, &tab.view);
+        }
         tab
     }
 
