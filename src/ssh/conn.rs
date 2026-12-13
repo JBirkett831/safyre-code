@@ -189,12 +189,22 @@ impl Conn {
     }
 
     /// Forward `localhost:local` to the server's `remote` port over the
-    /// shared connection (it must be up).
+    /// shared connection (it must be up). The server connects to its own
+    /// `localhost` (IPv4 or IPv6, whichever the program listens on).
     pub fn forward(&self, local: u16, remote: u16) -> Result<()> {
+        self.port_forward("forward", local, remote)
+    }
+
+    /// Remove a forward made by [`Conn::forward`].
+    pub fn cancel_forward(&self, local: u16, remote: u16) -> Result<()> {
+        self.port_forward("cancel", local, remote)
+    }
+
+    fn port_forward(&self, op: &str, local: u16, remote: u16) -> Result<()> {
         let out = Command::new("ssh")
             .args(self.master_args())
-            .args(["-O", "forward", "-L"])
-            .arg(format!("{local}:127.0.0.1:{remote}"))
+            .args(["-O", op, "-L"])
+            .arg(format!("{local}:localhost:{remote}"))
             .arg("--")
             .arg(&self.host)
             .stdin(Stdio::null())

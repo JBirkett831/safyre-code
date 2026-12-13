@@ -218,8 +218,10 @@ impl Terminals {
         // the first terminal starts when the pane first shows
         let w = Rc::downgrade(&me.inner);
         me.inner.stack.connect_map(move |_| {
+            // (not when a Run tab got here first)
             if let Some(inner) = w.upgrade()
                 && inner.made.get() == 0
+                && inner.notebook.n_pages() == 0
             {
                 Terminals { inner }.add();
             }
@@ -236,26 +238,7 @@ impl Terminals {
         let i = &self.inner;
         let n = i.made.get() + 1;
         i.made.set(n);
-        let term = new_terminal();
-        let label = gtk::Label::new(Some(&if n == 1 { "Terminal".to_string() } else { format!("Terminal {n}") }));
-        let close = gtk::Button::with_label("×");
-        close.add_css_class("flat");
-        close.add_css_class("tab-close");
-        close.set_tooltip_text(Some("Close this terminal"));
-        let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        head.append(&label);
-        head.append(&close);
-        let page = i.notebook.append_page(&term, Some(&head));
-        i.notebook.set_tab_reorderable(&term, true);
-        i.notebook.set_current_page(Some(page));
-        i.stack.set_visible_child_name("tabs");
-
-        let (nb, t) = (i.notebook.downgrade(), term.downgrade());
-        close.connect_clicked(move |_| {
-            if let (Some(nb), Some(t)) = (nb.upgrade(), t.upgrade()) {
-                remove(&nb, &t);
-            }
-        });
+        let term = self.tab(&if n == 1 { "Terminal".to_string() } else { format!("Terminal {n}") }, || {});
         let remote = i.loc.host().is_some();
         let nb = i.notebook.downgrade();
         let running = Running::default();
@@ -288,6 +271,51 @@ impl Terminals {
             }
         });
         term.grab_focus();
+        term
+    }
+
+    /// A tab named `name` in front, with nothing started in it (the caller
+    /// starts what runs there). `on_close` runs when its × is pressed, just
+    /// before the tab goes.
+    pub fn add_tab(&self, name: &str, on_close: impl Fn() + 'static) -> vte4::Terminal {
+        self.tab(name, on_close)
+    }
+
+    /// Bring `t`'s tab to the front (false when it is no longer a tab here).
+    pub fn show_tab(&self, t: &vte4::Terminal) -> bool {
+        let nb = &self.inner.notebook;
+        match nb.page_num(t) {
+            Some(n) => {
+                nb.set_current_page(Some(n));
+                self.inner.stack.set_visible_child_name("tabs");
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn tab(&self, name: &str, on_close: impl Fn() + 'static) -> vte4::Terminal {
+        let i = &self.inner;
+        let term = new_terminal();
+        let label = gtk::Label::new(Some(name));
+        let close = gtk::Button::with_label("×");
+        close.add_css_class("flat");
+        close.add_css_class("tab-close");
+        close.set_tooltip_text(Some("Close this terminal"));
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        head.append(&label);
+        head.append(&close);
+        let page = i.notebook.append_page(&term, Some(&head));
+        i.notebook.set_tab_reorderable(&term, true);
+        i.notebook.set_current_page(Some(page));
+        i.stack.set_visible_child_name("tabs");
+        let (nb, t) = (i.notebook.downgrade(), term.downgrade());
+        close.connect_clicked(move |_| {
+            if let (Some(nb), Some(t)) = (nb.upgrade(), t.upgrade()) {
+                on_close();
+                remove(&nb, &t);
+            }
+        });
         term
     }
 

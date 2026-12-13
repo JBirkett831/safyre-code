@@ -26,6 +26,12 @@
 //!   claude                print the Claude panel's state (or that there is none)
 //!   claudetext            print the Claude panel's screen
 //!   claude-found <yes|no> <yes|no>   show what a server check found (claude, tmux)
+//!   run | runmenu | runstop | runchange   ▶ Run: press, right-click menu, Stop, Change command…
+//!   runstate | runtext    print Run's state/command/address / the Run tab's screen
+//!   run-found <yes|no>    show what a server check found (tmux)
+//!   preview | previewclose | previewinfo   ⟳ Preview: open, close, print address and message
+//!   webshot <name>        save the preview's page as <dir>/<name>-web.png
+//!   js <code>             run JavaScript in the preview page
 
 mod common;
 
@@ -40,6 +46,7 @@ use safyre_code::projects::Store;
 use safyre_code::recovery::Recovery;
 use safyre_code::window::{Pane, ProjectWindow, Shared};
 use vte4::prelude::*;
+use webkit6::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -174,6 +181,62 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     let (c, t) = arg.split_once(' ').unwrap_or((arg, "yes"));
                     if let Some(p) = w.claude() {
                         p.found(safyre_code::claude::Found { claude: c == "yes", tmux: t == "yes" });
+                    }
+                }
+                "run" => w.runner().press(),
+                "runmenu" => w.runner().show_menu(),
+                "runstop" => w.runner().stop(),
+                "runchange" => w.runner().ask(),
+                "runstate" => {
+                    let r = w.runner();
+                    eprintln!(
+                        "runstate {:?} cmd {:?} url {:?} label {:?}",
+                        r.state(),
+                        r.command(),
+                        r.url(),
+                        w.run_button().label()
+                    );
+                }
+                "runtext" => eprintln!("runtext {:?}", w.runner().terminal().map(|t| screen(&t))),
+                "run-found" => w.runner().checked(safyre_code::run::Check {
+                    tmux: arg == "yes",
+                    session: safyre_code::run::Session::Gone,
+                }),
+                "preview" => w.previewer().press(),
+                "previewclose" => {
+                    if let Some(p) = w.previewer().current() {
+                        p.close();
+                    }
+                }
+                "previewinfo" => match w.previewer().current() {
+                    Some(p) => eprintln!(
+                        "previewinfo uri {:?} title {:?} message {:?} loading {}",
+                        p.view().uri(),
+                        p.view().title(),
+                        p.message(),
+                        p.view().is_loading()
+                    ),
+                    None => eprintln!("previewinfo none"),
+                },
+                "webshot" => {
+                    if let Some(p) = w.previewer().current() {
+                        let path = format!("{dir}/{arg}-web.png");
+                        p.view().snapshot(
+                            webkit6::SnapshotRegion::Visible,
+                            webkit6::SnapshotOptions::NONE,
+                            None::<&gtk::gio::Cancellable>,
+                            move |r| match r {
+                                Ok(t) => eprintln!("webshot {path} {:?}", t.save_to_png(&path).err()),
+                                Err(e) => eprintln!("webshot failed {e}"),
+                            },
+                        );
+                    }
+                }
+                "js" => {
+                    if let Some(p) = w.previewer().current() {
+                        p.view().evaluate_javascript(arg, None, None, None::<&gtk::gio::Cancellable>, |r| {
+                            eprintln!("js {:?}", r.map(|v| v.to_str().to_string()).map_err(|e| e.to_string()))
+                        });
                     }
                 }
                 _ => eprintln!("unknown command"),

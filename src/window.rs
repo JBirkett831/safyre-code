@@ -8,8 +8,10 @@ use crate::editor::view::{CloseState, EditorTabs};
 use crate::fs::ProjectFs;
 use crate::keys::{self, Mods, Shortcut};
 use crate::location::Location;
+use crate::preview::PreviewButton;
 use crate::projects::{Panes, Project, Store};
 use crate::recovery::Recovery;
+use crate::run::Run;
 use crate::ssh::Conn;
 use crate::term::Terminals;
 use crate::tree::{FileTree, under};
@@ -139,6 +141,9 @@ struct Inner {
     outer: gtk::Paned,
     run: gtk::Button,
     preview: gtk::Button,
+    /// ▶ Run and ⟳ Preview behind those beads.
+    runner: Run,
+    previewer: PreviewButton,
     note: gtk::Label,
     /// Shown when a server needs signing in again and the sign-in drop was closed.
     sign_in: gtk::Button,
@@ -204,12 +209,10 @@ impl ProjectWindow {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         header.append(&spacer);
-        // ▶ Run and ⟳ Preview are wired later (they do nothing yet)
         let run = gtk::Button::with_label("▶ Run");
         let preview = gtk::Button::with_label("⟳ Preview");
         for b in [&run, &preview] {
             b.add_css_class("bead");
-            b.set_sensitive(false);
             header.append(b);
         }
         let handle = gtk::WindowHandle::new();
@@ -238,6 +241,8 @@ impl ProjectWindow {
         let terminal = slot("terminal-pane");
         terminal.append(&terminals.widget());
         let claude = slot("claude-pane");
+        let runner = Run::new(&run, &loc, conn.clone(), fs.clone(), &root, shared.store.clone(), terminals.clone());
+        let previewer = PreviewButton::new(&preview, &loc, conn.clone(), fs.clone(), &root, runner.clone(), &tabs);
         let panel = layout.has(Pane::Claude).then(|| ClaudePanel::new(&loc, conn));
         let main = paned(gtk::Orientation::Horizontal, &editor, &claude);
         match &panel {
@@ -281,6 +286,8 @@ impl ProjectWindow {
                 outer,
                 run,
                 preview,
+                runner,
+                previewer,
                 note,
                 sign_in,
                 watcher: RefCell::new(None),
@@ -303,6 +310,18 @@ impl ProjectWindow {
         me.wire(&editor_stack);
         me.restore_tabs(project, &root);
         me.watch(app, &root);
+        // ▶ Run shows the terminal pane; a server Run still going is shown again
+        let w = Rc::downgrade(&me.inner);
+        me.inner.runner.on_show_pane(move || {
+            if let Some(inner) = w.upgrade()
+                && !inner.panes.borrow().shown[Pane::Terminal as usize]
+            {
+                ProjectWindow { inner }.toggle(Pane::Terminal);
+            }
+        });
+        if remote {
+            me.inner.runner.reopen();
+        }
         OPEN.with(|o| o.borrow_mut().push(me.clone()));
         me
     }
@@ -336,6 +355,12 @@ impl ProjectWindow {
     }
     pub fn preview_button(&self) -> gtk::Button {
         self.inner.preview.clone()
+    }
+    pub fn runner(&self) -> Run {
+        self.inner.runner.clone()
+    }
+    pub fn previewer(&self) -> PreviewButton {
+        self.inner.previewer.clone()
     }
     /// The files pane (the tree is its first child; search results can go below).
     pub fn files_pane(&self) -> gtk::Box {
@@ -478,12 +503,15 @@ impl ProjectWindow {
         self.inner.watcher.borrow().as_ref().map(Watcher::polling)
     }
 
-    /// The drop is going: stop following changes, end the terminals and Claude.
+    /// The drop is going: stop following changes, end the terminals, Run
+    /// (here; a server's keeps going), the preview and Claude.
     fn stop_watching(&self) {
         if let Some(w) = self.inner.watcher.borrow_mut().take() {
             w.stop();
         }
         self.inner.terminals.stop();
+        self.inner.runner.close();
+        self.inner.previewer.stop();
         if let Some(c) = &self.inner.claude {
             c.stop();
         }
