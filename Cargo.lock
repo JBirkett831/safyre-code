@@ -595,6 +595,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gtk4",
+ "rustix",
  "serde",
  "serde_json",
  "similar",

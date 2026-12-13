@@ -19,6 +19,13 @@
 //!   windows               print the open windows' titles
 //!   glow                  print which lines of the tab in front glow right now
 //!   note                  print the header note (e.g. Reconnecting…) and whether it polls
+//!   term <text>           type into the terminal in front (\n = Enter, \f = Ctrl+L's byte)
+//!   termtext | terms      print the front terminal's screen / how many terminals
+//!   newterm | closeterm   + / × on the terminal tabs
+//!   focus <editor|terminal|claude>
+//!   claude                print the Claude panel's state (or that there is none)
+//!   claudetext            print the Claude panel's screen
+//!   claude-found <yes|no> <yes|no>   show what a server check found (claude, tmux)
 
 mod common;
 
@@ -32,6 +39,7 @@ use safyre_code::location::Location;
 use safyre_code::projects::Store;
 use safyre_code::recovery::Recovery;
 use safyre_code::window::{Pane, ProjectWindow, Shared};
+use vte4::prelude::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -136,6 +144,38 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     eprintln!("glow {:?} lines {lines:?}", w.tabs().active_path());
                 }
                 "note" => eprintln!("note {:?} polling {:?}", w.note(), w.watch_polling()),
+                "term" => match w.terminals().current() {
+                    Some(t) => t.feed_child(arg.replace("\\n", "\n").replace("\\f", "\x0c").as_bytes()),
+                    None => eprintln!("no terminal"),
+                },
+                "termtext" => eprintln!("termtext {:?}", w.terminals().current().map(|t| screen(&t))),
+                "terms" => eprintln!("terms {} shown {}", w.terminals().count(), w.shown(Pane::Terminal)),
+                "newterm" => {
+                    w.terminals().add();
+                }
+                "closeterm" => w.terminals().close_current(),
+                "focus" => match arg {
+                    "terminal" => w.terminals().focus(),
+                    "claude" => w.claude().iter().for_each(|c| c.focus()),
+                    _ => {
+                        if let Some(v) = w.tabs().active_view() {
+                            v.grab_focus();
+                        }
+                    }
+                },
+                "claude" => eprintln!(
+                    "claude {:?} shown {} toggles {:?}",
+                    w.claude().map(|c| c.mode()),
+                    w.shown(Pane::Claude),
+                    w.layout().toggles
+                ),
+                "claudetext" => eprintln!("claudetext {:?}", w.claude().map(|c| screen(&c.terminal()))),
+                "claude-found" => {
+                    let (c, t) = arg.split_once(' ').unwrap_or((arg, "yes"));
+                    if let Some(p) = w.claude() {
+                        p.found(safyre_code::claude::Found { claude: c == "yes", tmux: t == "yes" });
+                    }
+                }
                 _ => eprintln!("unknown command"),
             }
         }
@@ -167,4 +207,10 @@ fn type_name(app: &gtk::Application, text: &str) {
         }
     }
     eprintln!("no name box open");
+}
+
+/// The terminal's screen, trailing blank lines dropped.
+fn screen(t: &vte4::Terminal) -> String {
+    let text = t.text_format(vte4::Format::Text).map(|g| g.to_string()).unwrap_or_default();
+    text.trim_end().to_string()
 }

@@ -105,3 +105,15 @@ window.safyre-code.dark .start-search image { color: #bbb; }
 window.safyre-code .login { padding: 18px 20px 16px 20px; }
 window.safyre-code .login .form-error { min-height: 36px; }
 window.safyre-code vte-terminal.login-term { padding: 8px; border-radius: 12px; }
+/* Terminal tabs and the Claude panel (terminal colours are set in term.rs). */
+window.safyre-code vte-terminal.safyre-term { padding: 6px 8px; }
+window.safyre-code notebook.term-tabs > header { background: transparent; border: none; box-shadow: none; }
+window.safyre-code notebook.term-tabs > header tab { min-height: 0; padding: 2px 8px; }
+window.safyre-code notebook.term-tabs button.flat { min-height: 0; min-width: 0; padding: 0 6px; border-radius: 999px; }
+window.safyre-code notebook.term-tabs button.term-plus { font-size: 16px; padding: 0 10px; margin-right: 4px; color: #333; }
+window.safyre-code.dark notebook.term-tabs > header tab { background: transparent; border-color: transparent; box-shadow: none; }
+window.safyre-code.dark notebook.term-tabs > header tab:checked { background: rgba(255, 255, 255, 0.08); }
+window.safyre-code.dark notebook.term-tabs label, window.safyre-code.dark notebook.term-tabs button { color: #eee; }
+window.safyre-code .claude-offer { padding: 24px; }
+window.safyre-code .claude-row { padding: 6px 8px 4px 10px; }
+window.safyre-code.dark .claude-offer label, window.safyre-code.dark .claude-row label { color: #eee; }

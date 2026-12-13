@@ -3,6 +3,7 @@
 //! sizes and visibility are remembered per project. Undecorated: meniscus
 //! draws the drop (as SafNet's `window.rs`).
 
+use crate::claude::ClaudePanel;
 use crate::editor::view::{CloseState, EditorTabs};
 use crate::fs::ProjectFs;
 use crate::keys::{self, Mods, Shortcut};
@@ -10,6 +11,7 @@ use crate::location::Location;
 use crate::projects::{Panes, Project, Store};
 use crate::recovery::Recovery;
 use crate::ssh::Conn;
+use crate::term::Terminals;
 use crate::tree::{FileTree, under};
 use crate::watch::{Status, Watcher};
 use gtk::glib;
@@ -84,13 +86,27 @@ pub fn file_list(paths: &[String]) -> String {
     }
 }
 
-/// `claude` on PATH here (no Claude panel or toggle without it).
-pub fn claude_on_path() -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::env::var_os("PATH").is_some_and(|p| {
-        std::env::split_paths(&p)
-            .any(|d| std::fs::metadata(d.join("claude")).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
-    })
+/// Which panes a project drop has, and which of them a key shows or hides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub panes: Vec<Pane>,
+    pub toggles: Vec<Shortcut>,
+}
+
+impl Layout {
+    pub fn has(&self, pane: Pane) -> bool {
+        self.panes.contains(&pane)
+    }
+}
+
+/// The drop's layout. No `claude` here: no Claude pane and no Super+L.
+pub fn layout(claude: bool) -> Layout {
+    let mut l = Layout { panes: vec![Pane::Files, Pane::Terminal], toggles: vec![Shortcut::ToggleFiles, Shortcut::ToggleTerminal] };
+    if claude {
+        l.panes.push(Pane::Claude);
+        l.toggles.push(Shortcut::ToggleClaude);
+    }
+    l
 }
 
 // ---- the window ----
@@ -112,6 +128,10 @@ struct Inner {
     shared: Shared,
     tabs: EditorTabs,
     tree: FileTree,
+    terminals: Terminals,
+    /// None when there is no `claude` here (no pane, no Super+L).
+    claude: Option<ClaudePanel>,
+    layout: Layout,
     slots: [gtk::Box; 3],
     /// files | rest, editor | Claude, top | terminal
     side: gtk::Paned,
@@ -127,7 +147,6 @@ struct Inner {
     panes: RefCell<Panes>,
     /// main / outer got their saved size once the window had a size.
     placed: [Cell<bool>; 2],
-    claude: Cell<bool>,
     /// The owner chose to close (or nothing needed asking).
     closing: Cell<bool>,
     save_timer: RefCell<Option<glib::SourceId>>,
@@ -197,21 +216,15 @@ impl ProjectWindow {
         handle.set_child(Some(&header));
 
         // panes
-        let slot = |class: &str, placeholder: Option<&str>| {
+        let slot = |class: &str| {
             let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
             b.add_css_class("pane");
             b.add_css_class(class);
-            if let Some(text) = placeholder {
-                let l = gtk::Label::new(Some(text));
-                l.add_css_class("placeholder");
-                l.set_vexpand(true);
-                b.append(&l);
-            }
             b
         };
-        let files = slot("files-pane", None);
+        let files = slot("files-pane");
         files.append(&tree.widget());
-        let editor = slot("editor-pane", None);
+        let editor = slot("editor-pane");
         let empty = gtk::Label::new(Some("No file open"));
         empty.add_css_class("placeholder");
         let editor_stack = gtk::Stack::new();
@@ -219,9 +232,19 @@ impl ProjectWindow {
         editor_stack.add_named(&empty, Some("empty"));
         editor_stack.set_visible_child_name("empty");
         editor.append(&editor_stack);
-        let claude = slot("claude-pane", Some("Claude"));
-        let terminal = slot("terminal-pane", Some("Terminal"));
+        let layout = layout(crate::claude::local_available());
+        let conn = loc.host().map(Conn::new);
+        let terminals = Terminals::new(&loc, conn.clone());
+        let terminal = slot("terminal-pane");
+        terminal.append(&terminals.widget());
+        let claude = slot("claude-pane");
+        let panel = layout.has(Pane::Claude).then(|| ClaudePanel::new(&loc, conn));
         let main = paned(gtk::Orientation::Horizontal, &editor, &claude);
+        match &panel {
+            Some(p) => claude.append(&p.widget()),
+            // no Claude here: the editor has the whole width
+            None => main.set_end_child(None::<&gtk::Widget>),
+        }
         let side = paned(gtk::Orientation::Horizontal, &files, &main);
         side.set_resize_start_child(false);
         side.set_resize_end_child(true);
@@ -249,6 +272,9 @@ impl ProjectWindow {
                 shared: shared.clone(),
                 tabs: tabs.clone(),
                 tree,
+                terminals,
+                claude: panel,
+                layout,
                 slots: [files, terminal, claude],
                 side,
                 main,
@@ -260,7 +286,6 @@ impl ProjectWindow {
                 watcher: RefCell::new(None),
                 panes: RefCell::new(project.panes.clone()),
                 placed: [Cell::new(false), Cell::new(false)],
-                claude: Cell::new(claude_on_path()),
                 closing: Cell::new(false),
                 save_timer: RefCell::new(None),
                 asking: glib::WeakRef::new(),
@@ -317,20 +342,18 @@ impl ProjectWindow {
         self.inner.slots[Pane::Files as usize].clone()
     }
 
-    /// Put the real terminal / Claude panel in place of the placeholder.
-    pub fn set_pane_content(&self, pane: Pane, w: &impl IsA<gtk::Widget>) {
-        assert!(pane != Pane::Files, "the files pane holds the tree");
-        let slot = &self.inner.slots[pane as usize];
-        while let Some(c) = slot.first_child() {
-            slot.remove(&c);
-        }
-        slot.append(w);
+    /// The bottom pane's terminal tabs.
+    pub fn terminals(&self) -> Terminals {
+        self.inner.terminals.clone()
     }
 
-    /// No Claude on this machine: no Claude pane and Super+L does nothing.
-    pub fn set_claude_available(&self, yes: bool) {
-        self.inner.claude.set(yes);
-        self.show_panes();
+    /// The Claude panel (None when there is no `claude` here).
+    pub fn claude(&self) -> Option<ClaudePanel> {
+        self.inner.claude.clone()
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.inner.layout
     }
 
     /// A short note in the header, e.g. "Reconnecting…" (None hides it).
@@ -349,7 +372,7 @@ impl ProjectWindow {
     }
 
     pub fn toggle(&self, pane: Pane) {
-        if pane == Pane::Claude && !self.inner.claude.get() {
+        if !self.inner.layout.has(pane) {
             return;
         }
         let show = !self.shown(pane);
@@ -357,11 +380,15 @@ impl ProjectWindow {
         let slot = &self.inner.slots[pane as usize];
         let had_focus = GtkWindowExt::focus(&self.inner.window).is_some_and(|f| f.is_ancestor(slot));
         self.show_panes();
-        // hiding the pane that has the keyboard hands it to the editor
-        if !show
-            && had_focus
-            && let Some(v) = self.inner.tabs.active_view()
-        {
+        if show {
+            // a terminal or Claude shown by key gets the keyboard
+            match pane {
+                Pane::Terminal => self.inner.terminals.focus(),
+                Pane::Claude => self.inner.claude.iter().for_each(ClaudePanel::focus),
+                Pane::Files => {}
+            }
+        } else if had_focus && let Some(v) = self.inner.tabs.active_view() {
+            // hiding the pane that has the keyboard hands it to the editor
             v.grab_focus();
         }
         self.save_soon();
@@ -383,15 +410,25 @@ impl ProjectWindow {
         let in_terminal = focus.is_some_and(|f| {
             f.is_ancestor(&self.inner.slots[Pane::Terminal as usize]) || f.is_ancestor(&self.inner.slots[Pane::Claude as usize])
         });
-        if !in_terminal && let Some(e) = keys::text_edit(key, mods) {
-            self.inner.tabs.edit_text(e);
-            return true;
+        if let Some(e) = keys::text_edit(key, mods) {
+            if !in_terminal {
+                self.inner.tabs.edit_text(e);
+                return true;
+            }
+            // Super+C / Super+V / Super+A in a terminal (Ctrl stays the terminal's)
+            if crate::term::text_edit(GtkWindowExt::focus(&self.inner.window), e) {
+                return true;
+            }
         }
         match keys::route(in_terminal, key, mods) {
+            // a pane this drop doesn't have (no Claude here): the key isn't ours
+            Some(s @ (Shortcut::ToggleFiles | Shortcut::ToggleTerminal | Shortcut::ToggleClaude))
+                if !self.inner.layout.toggles.contains(&s) =>
+            {
+                return false;
+            }
             Some(Shortcut::ToggleFiles) => self.toggle(Pane::Files),
             Some(Shortcut::ToggleTerminal) => self.toggle(Pane::Terminal),
-            // no Claude here: the key isn't ours
-            Some(Shortcut::ToggleClaude) if !self.inner.claude.get() => return false,
             Some(Shortcut::ToggleClaude) => self.toggle(Pane::Claude),
             // file jump and project search arrive with search
             Some(Shortcut::FileJump | Shortcut::ProjectSearch) | None => return false,
@@ -441,17 +478,22 @@ impl ProjectWindow {
         self.inner.watcher.borrow().as_ref().map(Watcher::polling)
     }
 
+    /// The drop is going: stop following changes, end the terminals and Claude.
     fn stop_watching(&self) {
         if let Some(w) = self.inner.watcher.borrow_mut().take() {
             w.stop();
+        }
+        self.inner.terminals.stop();
+        if let Some(c) = &self.inner.claude {
+            c.stop();
         }
     }
 
     fn show_panes(&self) {
         let i = &self.inner;
         let shown = i.panes.borrow().shown;
-        for (n, slot) in i.slots.iter().enumerate() {
-            slot.set_visible(shown[n] && (n != Pane::Claude as usize || i.claude.get()));
+        for (n, (slot, pane)) in i.slots.iter().zip([Pane::Files, Pane::Terminal, Pane::Claude]).enumerate() {
+            slot.set_visible(shown[n] && i.layout.has(pane));
         }
     }
 
@@ -695,6 +737,18 @@ mod tests {
         assert_eq!(close_question(&kept, true), Some(CloseQuestion::KeptForNextTime));
         assert_eq!(close_question(&lost, false), Some(CloseQuestion::WouldLose));
         assert_eq!(close_question(&lost, true), Some(CloseQuestion::WouldLose));
+    }
+
+    #[test]
+    fn no_local_claude_hides_panel() {
+        let l = layout(false);
+        assert_eq!(l.panes, [Pane::Files, Pane::Terminal]);
+        assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal]);
+        assert!(!l.has(Pane::Claude));
+        let l = layout(true);
+        assert_eq!(l.panes, [Pane::Files, Pane::Terminal, Pane::Claude]);
+        assert_eq!(l.toggles, [Shortcut::ToggleFiles, Shortcut::ToggleTerminal, Shortcut::ToggleClaude]);
+        assert!(l.has(Pane::Claude));
     }
 
     #[test]

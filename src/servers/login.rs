@@ -4,7 +4,7 @@
 
 use crate::ssh::{Conn, SshError};
 use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::glib;
 use std::cell::RefCell;
 use std::rc::Rc;
 use vte4::prelude::*;
@@ -93,7 +93,7 @@ fn login_drop(app: &gtk::Application, host: &str, on_done: Box<dyn FnOnce(bool)>
     head.append(&hint);
     let handle = gtk::WindowHandle::new();
     handle.set_child(Some(&head));
-    let term = vte4::Terminal::new();
+    let term = crate::term::new_terminal();
     term.set_size(80, 14);
     term.add_css_class("login-term");
     term.set_vexpand(true);
@@ -132,7 +132,6 @@ fn login_drop(app: &gtk::Application, host: &str, on_done: Box<dyn FnOnce(bool)>
     }
     window.set_application(Some(app));
     crate::style::adopt(&window);
-    term_colours(&term);
     LOGINS.with(|l| l.borrow_mut().push((host.to_string(), Login { window: window.clone(), waiting: vec![on_done] })));
 
     let argv = sign_in_argv(&conn);
@@ -142,9 +141,11 @@ fn login_drop(app: &gtk::Application, host: &str, on_done: Box<dyn FnOnce(bool)>
             show_row(&row, false);
             term.reset(true, true);
             let (row, failed) = (row.clone(), failed.clone());
-            spawn(&term, &argv, move || {
-                failed.set_text("Couldn't start the sign-in.");
-                show_row(&row, true);
+            crate::term::spawn_with(&term, argv.clone(), None, move |r| {
+                if r.is_err() {
+                    failed.set_text("Couldn't start the sign-in.");
+                    show_row(&row, true);
+                }
             });
             term.grab_focus();
         })
@@ -181,43 +182,12 @@ fn show_row(row: &gtk::Box, on: bool) {
     row.set_can_target(on);
 }
 
-/// Start `argv` in the terminal (small and local: the terminal panel has
-/// its own spawning).
 /// `ssh <shared connection> -t -- host true`, giving up on an unreachable
 /// server after 15 s like every other connection.
 pub fn sign_in_argv(conn: &Conn) -> Vec<String> {
     let mut v = conn.interactive_argv(Some("true"));
     v.splice(1..1, ["-o".to_string(), "ConnectTimeout=15".to_string()]);
     v
-}
-
-fn spawn(term: &vte4::Terminal, argv: &[String], failed: impl FnOnce() + 'static) {
-    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let t = term.downgrade();
-    term.spawn_async(
-        vte4::PtyFlags::DEFAULT,
-        None,
-        &argv,
-        &[],
-        glib::SpawnFlags::SEARCH_PATH,
-        || {},
-        -1,
-        None::<&gio::Cancellable>,
-        move |r| {
-            if let (Err(e), Some(_)) = (r, t.upgrade()) {
-                eprintln!("safyre-code: starting ssh: {e}");
-                failed();
-            }
-        },
-    );
-}
-
-/// Terminal colours from the Safyre palette (light or dark).
-fn term_colours(term: &vte4::Terminal) {
-    let (fg, bg) = if crate::style::is_dark() { ("#eeeeee", "#1e1e20") } else { ("#333333", "#f8f8f6") };
-    if let (Ok(fg), Ok(bg)) = (gtk::gdk::RGBA::parse(fg), gtk::gdk::RGBA::parse(bg)) {
-        term.set_colors(Some(&fg), Some(&bg), &[]);
-    }
 }
 
 #[cfg(test)]

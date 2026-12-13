@@ -1,4 +1,5 @@
 pub mod app;
+pub mod claude;
 pub mod conflict;
 pub mod dialog;
 pub mod editor;
@@ -11,6 +12,7 @@ pub mod servers;
 pub mod ssh;
 pub mod start;
 pub mod style;
+pub mod term;
 pub mod tree;
 pub mod watch;
 pub mod window;
