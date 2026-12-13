@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<style-scheme id="safyre-dark" name="Safyre Dark" version="1.0">
+  <author>Safyre</author>
+  <description>Safyre Code editor colours</description>
+  <style name="text" foreground="#e6e6e6" background="#1e1e20"/>
+  <style name="selection" background="#3a3a55"/>
+  <style name="current-line" background="#28282b"/>
+  <style name="line-numbers" foreground="#7d7d82" background="#1e1e20"/>
+  <style name="cursor" foreground="#e6e6e6"/>
+  <style name="right-margin" foreground="#7d7d82"/>
+  <style name="bracket-match" background="#3a3a55"/>
+  <style name="def:comment" foreground="#7d7d82" italic="true"/>
+  <style name="def:keyword" foreground="#9aa0ff"/>
+  <style name="def:string" foreground="#7ccf9b"/>
+  <style name="def:number" foreground="#e8a96a"/>
+  <style name="def:constant" foreground="#e8a96a"/>
+  <style name="def:type" foreground="#9aa0ff"/>
+  <style name="def:function" foreground="#e6e6e6"/>
+  <style name="def:error" foreground="#c0392b" underline="error"/>
+</style-scheme>

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Safyre Code
+Comment=Code editor
+Exec=safyre-code
+Icon=safyre-code
+Categories=Development;TextEditor;
+StartupWMClass=org.safyre.Code

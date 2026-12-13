@@ -1,0 +1,16 @@
+[package]
+name = "safyre-code"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Safyre Code, a drop-style code editor for Safyre OS"
+
+[dependencies]
+anyhow = "1"
+gtk = { version = "0.11", package = "gtk4", features = ["v4_14"] }
+sourceview5 = "0.11"
+vte4 = "0.10"
+webkit6 = { version = "0.6", features = ["v2_52"] }
+
+[lints.rust]
+unsafe_code = "deny"
