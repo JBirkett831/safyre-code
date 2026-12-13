@@ -12,6 +12,7 @@ use crate::tree::join;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -54,21 +55,39 @@ pub fn git_excludes() -> String {
     SKIP.iter().map(|d| sh(&format!(":(exclude,glob)**/{d}/**"))).collect::<Vec<_>>().join(" ")
 }
 
-/// Parse [`command`]'s output. The file name ends at the first NUL, so
-/// colons in names (`a:b.txt`) and in the text are kept as they are.
+/// A path from a listing that stays inside the project: relative, no `..`.
+pub fn inside(rel: &str) -> bool {
+    !rel.is_empty() && !rel.starts_with('/') && rel.split('/').all(|c| c != "..")
+}
+
+/// Parse [`command`]'s output, record by record: name NUL line (NUL or
+/// `:`) text newline. The name ends at the NUL, so colons and even newlines
+/// in names (`a:b.txt`, a folder called `x\n..`) are kept as they are.
+/// Paths leading out of the project are dropped, and so is a last record
+/// cut off by the output cap.
 pub fn parse(out: &str) -> Vec<Hit> {
-    out.split('\n')
-        .filter_map(|l| {
-            let (path, rest) = l.split_once('\0')?;
-            let path = path.strip_prefix("./").unwrap_or(path);
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            let sep = rest[digits..].chars().next()?;
-            if path.is_empty() || digits == 0 || !(sep == '\0' || sep == ':') {
-                return None;
+    let mut hits = Vec::new();
+    let mut rest = out;
+    while let Some(nul) = rest.find('\0') {
+        let (name, after) = (&rest[..nul], &rest[nul + 1..]);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !matches!(after.as_bytes().get(digits), Some(b'\0' | b':')) {
+            // not a record: skip a line
+            match rest.find('\n') {
+                Some(n) => rest = &rest[n + 1..],
+                None => break,
             }
-            Some(Hit { path: path.to_string(), line: rest[..digits].parse().ok()?, text: rest[digits + 1..].to_string() })
-        })
-        .collect()
+            continue;
+        }
+        let body = &after[digits + 1..];
+        let Some(end) = body.find('\n') else { break }; // cut off
+        let path = name.strip_prefix("./").unwrap_or(name);
+        if let (true, Ok(line)) = (inside(path), after[..digits].parse()) {
+            hits.push(Hit { path: path.to_string(), line, text: body[..end].to_string() });
+        }
+        rest = &body[end + 1..];
+    }
+    hits
 }
 
 // ---- running it ----
@@ -123,8 +142,8 @@ impl Shell {
     }
 
     /// Run an [`in_project`] script (blocking: call from a worker thread).
-    /// Ok((output, error text)); Err is for the owner.
-    pub fn run(&self, script: &str) -> Result<(String, String), String> {
+    /// Err is for the owner.
+    pub fn run(&self, script: &str) -> Result<Reply, String> {
         let out = match self {
             Shell::Local => std::process::Command::new("sh")
                 .arg("-c")
@@ -137,10 +156,10 @@ impl Shell {
                 })?,
             Shell::Remote(c) => c.run(script, None).map_err(|e| e.to_string())?,
         };
-        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let key = format!("{BEGIN}\n");
-        let Some(at) = stdout.find(&key) else {
+        let key = key.as_bytes();
+        let Some(at) = out.stdout.windows(key.len()).position(|w| w == key) else {
             eprintln!("safyre-code: search: unexpected reply: {stderr}");
             return Err("Couldn't search here".into());
         };
@@ -149,8 +168,19 @@ impl Shell {
             eprintln!("safyre-code: search: {stderr}");
             return Err("The project folder isn't there any more".into());
         }
-        Ok((stdout[at + key.len()..].to_string(), stderr))
+        let body = &out.stdout[at + key.len()..];
+        Ok(Reply { out: String::from_utf8_lossy(body).into_owned(), err: stderr, capped: body.len() >= MAX_OUTPUT })
     }
+}
+
+/// What a script printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub out: String,
+    /// Its complaints (empty when all went well).
+    pub err: String,
+    /// The output reached [`MAX_OUTPUT`]: there was more.
+    pub capped: bool,
 }
 
 // ---- replacing ----
@@ -196,6 +226,66 @@ impl Matcher {
         out
     }
 
+    /// The pattern matches empty text (`x*`, `^`): replacing with it would
+    /// put text between every letter, so it isn't used for replacing.
+    pub fn matches_empty(&self) -> bool {
+        self.re.is_match("")
+    }
+
+    /// Numbers (1-based) of the lines with a match, as the search lists them.
+    pub fn lines(&self, text: &str) -> Vec<u32> {
+        text.split_inclusive('\n')
+            .enumerate()
+            .filter(|(_, l)| self.re.is_match(l.strip_suffix('\n').unwrap_or(l)))
+            .map(|(n, _)| n as u32 + 1)
+            .collect()
+    }
+
+    /// With a pattern, every group `with` names (`$1`, `$name`, `${name}`)
+    /// must exist: a missing one would quietly turn into nothing (`$price`
+    /// in a PHP or JS line). Err holds the first missing one as written.
+    /// Plain text is put in as written, `$` and all.
+    pub fn check_with(&self, with: &str) -> Result<(), String> {
+        if !self.regex {
+            return Ok(());
+        }
+        let (b, mut i) = (with.as_bytes(), 0);
+        while i < b.len() {
+            if b[i] != b'$' {
+                i += 1;
+                continue;
+            }
+            let (name, written, next) = match b.get(i + 1) {
+                Some(b'$') => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'{') => match with[i + 2..].find('}') {
+                    Some(e) => (&with[i + 2..i + 2 + e], &with[i..i + 3 + e], i + 3 + e),
+                    None => {
+                        i += 1;
+                        continue;
+                    }
+                },
+                _ => {
+                    let n = b[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+                    (&with[i + 1..i + 1 + n], &with[i..i + 1 + n], i + 1 + n)
+                }
+            };
+            if !name.is_empty() || written.starts_with("${") {
+                let ok = match name.parse::<usize>() {
+                    Ok(n) => n < self.re.captures_len(),
+                    Err(_) => self.re.capture_names().any(|g| g == Some(name)),
+                };
+                if !ok {
+                    return Err(written.to_string());
+                }
+            }
+            i = next.max(i + 1);
+        }
+        Ok(())
+    }
+
     /// `text` with every match replaced, and how many there were.
     pub fn replace(&self, text: &str, with: &str) -> (String, usize) {
         let reps = self.replacements(text, with);
@@ -228,6 +318,9 @@ pub enum Skip {
     Changed,
     /// Writing it failed.
     NotSaved,
+    /// Its matching lines aren't the ones the search listed (changed since,
+    /// or a pattern that matches differently when replacing).
+    Differs,
 }
 
 impl Skip {
@@ -235,7 +328,7 @@ impl Skip {
         match self {
             Skip::CantChange => "can't be changed here",
             Skip::Unreadable => "couldn't be read",
-            Skip::Changed => "changed since the search",
+            Skip::Changed | Skip::Differs => "changed since the search",
             Skip::NotSaved => "couldn't be saved",
         }
     }
@@ -284,14 +377,14 @@ pub fn skipped_words(skipped: &[(String, Skip)]) -> String {
     format!("Left alone: {}.", groups.join("; "))
 }
 
-/// "12 lines in 3 files", and whether more were cut off.
+/// "12 lines in 3 files", or that more were cut off.
 pub fn summary(hits: &[Hit], truncated: bool) -> String {
     let files: std::collections::BTreeSet<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    if truncated {
+        return format!("Showing the first {} — narrow the search to see the rest", plural(hits.len(), "line", "lines"));
+    }
     if hits.is_empty() {
         return "Nothing found".into();
-    }
-    if truncated {
-        return format!("Showing the first {LIMIT} lines — narrow the search to see the rest");
     }
     format!("Found on {} in {}", plural(hits.len(), "line", "lines"), plural(files.len(), "file", "files"))
 }
@@ -305,23 +398,29 @@ pub struct Planned {
     pub count: usize,
 }
 
-/// Count one closed file for replace-all (worker thread).
-pub fn count_file(fs: &dyn ProjectFs, path: &str, m: &Matcher, with: &str) -> Result<Planned, Skip> {
+/// Count one closed file for replace-all (worker thread). `lines`: the
+/// lines the search listed in it; a file matching on other lines is left
+/// alone ([`Skip::Differs`]).
+pub fn count_file(fs: &dyn ProjectFs, path: &str, m: &Matcher, with: &str, lines: &[u32]) -> Result<Planned, Skip> {
     let file = fs.read(path).map_err(|e| {
         eprintln!("safyre-code: replace: reading {path}: {e:#}");
         Skip::Unreadable
     })?;
     let (text, count) = plan(&file, m, with)?;
+    if m.lines(&file.text) != lines {
+        return Err(Skip::Differs);
+    }
     Ok(Planned { stamp: file.stamp, text, count })
 }
 
 /// Write one counted file (worker thread), unless it changed since it was
 /// counted (then it is left alone, as a tab never overwrites an outside
-/// change). `None`: count it now first. Returns how many were replaced.
-pub fn write_file(fs: &dyn ProjectFs, path: &str, planned: Option<Planned>, m: &Matcher, with: &str) -> Result<usize, Skip> {
+/// change). `None`: count it now first (`lines` as for [`count_file`]).
+/// Returns how many were replaced.
+pub fn write_file(fs: &dyn ProjectFs, path: &str, planned: Option<Planned>, m: &Matcher, with: &str, lines: &[u32]) -> Result<usize, Skip> {
     let p = match planned {
         Some(p) => p,
-        None => count_file(fs, path, m, with)?,
+        None => count_file(fs, path, m, with, lines)?,
     };
     if p.count == 0 {
         return Ok(0);
@@ -565,6 +664,7 @@ impl SearchPanel {
             let Some(obj) = inner.store.item(pos).and_downcast::<glib::BoxedAnyObject>() else { return };
             let p = SearchPanel { inner };
             let r = match &*obj.borrow::<Row>() {
+                Row::File { path, .. } | Row::Hit(Hit { path, .. }) if !inside(path) => Err(anyhow::anyhow!("{path} is outside the project")),
                 Row::File { path, .. } => p.inner.tabs.open(&join(&p.inner.root, path)),
                 Row::Hit(h) => {
                     let cols = p.inner.shown.borrow().as_ref().and_then(|s| Matcher::new(&s.query, s.regex, s.case).ok()).and_then(|m| m.first_in(&h.text));
@@ -647,15 +747,16 @@ impl SearchPanel {
                         p.show(None);
                         p.inner.status.set_text(&e);
                     }
-                    Ok((out, err)) => {
-                        let mut hits = parse(&out);
-                        if hits.is_empty() && !err.is_empty() {
-                            eprintln!("safyre-code: search: {err}");
+                    Ok(reply) => {
+                        let mut hits = parse(&reply.out);
+                        if hits.is_empty() && !reply.err.is_empty() {
+                            eprintln!("safyre-code: search: {}", reply.err);
                             p.show(None);
                             p.inner.status.set_text(if regex { "That pattern doesn't work" } else { "Couldn't search here" });
                             return;
                         }
-                        let truncated = hits.len() > LIMIT;
+                        // more than shown: past the line cap (names may hold newlines) or the byte cap
+                        let truncated = hits.len() > LIMIT || reply.capped || reply.out.matches('\n').count() > LIMIT;
                         hits.truncate(LIMIT);
                         // grep lists folders in disk order; lines stay in order
                         hits.sort_by(|a, b| a.path.cmp(&b.path));
@@ -720,32 +821,54 @@ impl SearchPanel {
                 return;
             }
         };
+        if m.matches_empty() {
+            self.set_note(Some("This pattern also matches empty text, so it can't be used for replacing"));
+            return;
+        }
         let with = i.with.text().to_string();
-        let mut files: Vec<String> = shown.hits.iter().map(|h| join(&i.root, &h.path)).collect();
-        files.dedup();
-        let (open, closed): (Vec<String>, Vec<String>) = files.into_iter().partition(|p| i.tabs.view(p).is_some());
+        if let Err(g) = m.check_with(&with) {
+            self.set_note(Some(&format!("The pattern has no group {g} for the replacement — write $$ for a plain $")));
+            return;
+        }
+        // the lines the search listed, per file (never a path leading out)
+        let mut lines: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut skipped = Vec::new();
+        for h in &shown.hits {
+            if inside(&h.path) {
+                lines.entry(join(&i.root, &h.path)).or_default().push(h.line);
+            } else {
+                skipped.push((h.path.clone(), Skip::CantChange));
+            }
+        }
+        for v in lines.values_mut() {
+            v.dedup();
+        }
+        let (open, closed): (Vec<String>, Vec<String>) = lines.keys().cloned().partition(|p| i.tabs.view(p).is_some());
         i.busy.set(true);
         self.update_replace();
         self.set_note(Some("Counting…"));
-        let (shell, m2, with2) = (i.shell.clone(), m.clone(), with.clone());
+        let (shell, m2, with2, lines2) = (i.shell.clone(), m.clone(), with.clone(), lines.clone());
         let me = Rc::downgrade(&self.inner);
         crate::servers::background(
             move || {
                 let fs = shell.fs();
-                closed.into_iter().map(|p| (count_file(&*fs, &p, &m2, &with2), p)).collect::<Vec<_>>()
+                closed.into_iter().map(|p| (count_file(&*fs, &p, &m2, &with2, &lines2[&p]), p)).collect::<Vec<_>>()
             },
             move |counted| {
                 let Some(inner) = me.upgrade() else { return };
-                SearchPanel { inner }.ask(shown, m, with, open, counted);
+                SearchPanel { inner }.ask(Job { shown, m, with, lines, open, counted, skipped });
             },
         );
     }
 
-    fn ask(&self, shown: Shown, m: Matcher, with: String, open: Vec<String>, counted: Vec<(Result<Planned, Skip>, String)>) {
+    fn ask(&self, job: Job) {
         let i = &self.inner;
-        let (mut n, mut files, mut skipped) = (0, 0, Vec::new());
+        let Job { shown, m, with, lines, open, counted, mut skipped } = job;
+        let (mut n, mut files) = (0, 0);
         for p in &open {
-            match tab_replace(&i.tabs, p, &m, &with, false) {
+            // unsaved typing in a tab is the owner's: plain text replaces it as it is
+            let check = (shown.regex || !i.tabs.is_unsaved(p)).then(|| lines[p].as_slice());
+            match tab_replace(&i.tabs, p, &m, &with, false, check) {
                 Some(Ok(k)) if k > 0 => (n, files) = (n + k, files + 1),
                 Some(Err(s)) => skipped.push((p.clone(), s)),
                 _ => {}
@@ -761,6 +884,11 @@ impl SearchPanel {
                 Ok(_) => {}
                 Err(s) => skipped.push((p, s)),
             }
+        }
+        // grep's patterns and ours disagree somewhere: change nothing
+        if shown.regex && skipped.iter().any(|(_, s)| *s == Skip::Differs) {
+            self.done(Some("This pattern finds different things when replacing — try plain text"));
+            return;
         }
         if n == 0 {
             let mut s = "Nothing to replace.".to_string();
@@ -782,27 +910,35 @@ impl SearchPanel {
             self.done(None);
             return;
         };
-        let job = RefCell::new(Some((m, with, open, planned, skipped)));
+        let job = RefCell::new(Some((m, with, lines, open, planned, skipped)));
         let me = Rc::downgrade(&self.inner);
         crate::dialog::ask(&window, &question(n, files), &detail, &["Cancel", "Replace"], true, move |c| {
             let Some(inner) = me.upgrade() else { return };
             let p = SearchPanel { inner };
-            let Some((m, with, open, planned, skipped)) = job.borrow_mut().take() else { return };
+            let Some((m, with, lines, open, planned, skipped)) = job.borrow_mut().take() else { return };
             if c == Some(1) {
-                p.apply(m, with, open, planned, skipped);
+                p.apply(m, with, lines, open, planned, skipped);
             } else {
                 p.done(None);
             }
         });
     }
 
-    fn apply(&self, m: Matcher, with: String, open: Vec<String>, planned: Vec<(String, Planned)>, mut skipped: Vec<(String, Skip)>) {
+    fn apply(
+        &self,
+        m: Matcher,
+        with: String,
+        lines: BTreeMap<String, Vec<u32>>,
+        open: Vec<String>,
+        planned: Vec<(String, Planned)>,
+        mut skipped: Vec<(String, Skip)>,
+    ) {
         let i = &self.inner;
         let (mut n, mut files) = (0, 0);
         // a file whose tab closed meanwhile is counted again from disk
         let mut to_write: Vec<(String, Option<Planned>)> = Vec::new();
         for p in open {
-            match tab_replace(&i.tabs, &p, &m, &with, true) {
+            match tab_replace(&i.tabs, &p, &m, &with, true, None) {
                 Some(Ok(0)) => {}
                 Some(Ok(k)) => (n, files) = (n + k, files + 1),
                 Some(Err(s)) => skipped.push((p, s)),
@@ -811,7 +947,7 @@ impl SearchPanel {
         }
         for (p, pl) in planned {
             // opened in a tab since counting: change it there instead
-            match tab_replace(&i.tabs, &p, &m, &with, true) {
+            match tab_replace(&i.tabs, &p, &m, &with, true, None) {
                 Some(Ok(0)) => {}
                 Some(Ok(k)) => (n, files) = (n + k, files + 1),
                 Some(Err(s)) => skipped.push((p, s)),
@@ -827,7 +963,10 @@ impl SearchPanel {
         crate::servers::background(
             move || {
                 let fs = shell.fs();
-                to_write.into_iter().map(|(p, pl)| (write_file(&*fs, &p, pl, &m, &with), p)).collect::<Vec<_>>()
+                to_write
+                    .into_iter()
+                    .map(|(p, pl)| (write_file(&*fs, &p, pl, &m, &with, lines.get(&p).map_or(&[][..], |l| l.as_slice())), p))
+                    .collect::<Vec<_>>()
             },
             move |written| {
                 let Some(inner) = me.upgrade() else { return };
@@ -846,15 +985,31 @@ impl SearchPanel {
     }
 }
 
+/// A replace-all after counting, before asking.
+struct Job {
+    shown: Shown,
+    m: Matcher,
+    with: String,
+    /// Lines the search listed, by absolute path.
+    lines: BTreeMap<String, Vec<u32>>,
+    open: Vec<String>,
+    counted: Vec<(Result<Planned, Skip>, String)>,
+    skipped: Vec<(String, Skip)>,
+}
+
 /// Replace-all in an open tab's text (`apply`), or just count. The tab's
 /// usual autosave then saves it; one undo takes it back. None: no tab.
-fn tab_replace(tabs: &EditorTabs, path: &str, m: &Matcher, with: &str, apply: bool) -> Option<Result<usize, Skip>> {
+/// `lines`: the lines the search listed; other matching lines → Differs.
+fn tab_replace(tabs: &EditorTabs, path: &str, m: &Matcher, with: &str, apply: bool, lines: Option<&[u32]>) -> Option<Result<usize, Skip>> {
     let view = tabs.view(path)?;
     if !view.is_editable() {
         return Some(Err(Skip::CantChange));
     }
     let buf = view.buffer();
     let text = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+    if lines.is_some_and(|l| m.lines(&text) != l) {
+        return Some(Err(Skip::Differs));
+    }
     let reps = m.replacements(&text, with);
     if apply && !reps.is_empty() {
         // char offsets, applied last to first so the earlier ones stay put
@@ -978,21 +1133,22 @@ mod tests {
         let many: String = (0..LIMIT + 50).map(|i| format!("needle {i}\n")).collect();
         std::fs::write(root.join("a.txt"), many).unwrap();
         let root = root.to_str().unwrap();
-        let (out, err) = Shell::Local.run(&script(root, "needle", false, true)).unwrap();
-        let hits = parse(&out);
+        let r = Shell::Local.run(&script(root, "needle", false, true)).unwrap();
+        let (hits, err) = (parse(&r.out), r.err);
+        assert!(!r.capped);
         assert_eq!(hits.len(), LIMIT + 1, "capped one past the limit, so we know there were more ({err})");
         assert_eq!(hits[0], hit("a.txt", 1, "needle 0"));
         assert!(!d.path().join("pwned").exists());
         // git found in a repo: same answers
         assert!(Command::new("git").args(["init", "-q", "."]).current_dir(root).status().unwrap().success());
-        let (out, _) = Shell::Local.run(&script(root, "needle 7", false, true)).unwrap();
-        assert_eq!(parse(&out)[0], hit("a.txt", 8, "needle 7"));
+        let r = Shell::Local.run(&script(root, "needle 7", false, true)).unwrap();
+        assert_eq!(parse(&r.out)[0], hit("a.txt", 8, "needle 7"));
         // a folder that's gone
         let gone = d.path().join("gone");
         assert_eq!(Shell::Local.run(&script(gone.to_str().unwrap(), "x", false, true)).unwrap_err(), "The project folder isn't there any more");
         // a bad pattern: no hits, grep's complaint comes back
-        let (out, err) = Shell::Local.run(&script(root, "(", true, true)).unwrap();
-        assert!(parse(&out).is_empty() && !err.is_empty());
+        let r = Shell::Local.run(&script(root, "(", true, true)).unwrap();
+        assert!(parse(&r.out).is_empty() && !r.err.is_empty());
     }
 
     #[test]
@@ -1042,7 +1198,7 @@ mod tests {
         assert_eq!(summary(&[h("a"), h("a"), h("b")], false), "Found on 3 lines in 2 files");
         assert_eq!(summary(&[h("a")], false), "Found on 1 line in 1 file");
         assert_eq!(summary(&[], false), "Nothing found");
-        assert!(summary(&[h("a")], true).starts_with("Showing the first 2000"));
+        assert_eq!(summary(&[h("a")], true), "Showing the first 1 line — narrow the search to see the rest");
     }
 
     #[test]
@@ -1054,21 +1210,93 @@ mod tests {
         std::fs::write(f("c.bin"), b"old\0").unwrap();
         let m = Matcher::new("old", false, true).unwrap();
         let fs = LocalFs;
-        let a = count_file(&fs, &f("a.txt"), &m, "new").unwrap();
+        let a = count_file(&fs, &f("a.txt"), &m, "new", &[1]).unwrap();
         assert_eq!((a.count, a.text.as_str()), (2, "new new\n"));
-        let b = count_file(&fs, &f("b.txt"), &m, "new").unwrap();
-        assert_eq!(count_file(&fs, &f("c.bin"), &m, "new"), Err(Skip::CantChange));
-        assert_eq!(count_file(&fs, &f("gone"), &m, "new"), Err(Skip::Unreadable));
+        let b = count_file(&fs, &f("b.txt"), &m, "new", &[1]).unwrap();
+        assert_eq!(count_file(&fs, &f("c.bin"), &m, "new", &[1]), Err(Skip::CantChange));
+        assert_eq!(count_file(&fs, &f("gone"), &m, "new", &[1]), Err(Skip::Unreadable));
         // b changes after it was counted: left alone
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(f("b.txt"), "old and more\n").unwrap();
-        assert_eq!(write_file(&fs, &f("a.txt"), Some(a), &m, "new"), Ok(2));
-        assert_eq!(write_file(&fs, &f("b.txt"), Some(b), &m, "new"), Err(Skip::Changed));
+        assert_eq!(write_file(&fs, &f("a.txt"), Some(a), &m, "new", &[1]), Ok(2));
+        assert_eq!(write_file(&fs, &f("b.txt"), Some(b), &m, "new", &[1]), Err(Skip::Changed));
         assert_eq!(std::fs::read_to_string(f("a.txt")).unwrap(), "new new\n");
         assert_eq!(std::fs::read_to_string(f("b.txt")).unwrap(), "old and more\n");
         // not counted yet (its tab closed meanwhile): counted and written now
-        assert_eq!(write_file(&fs, &f("b.txt"), None, &m, "new"), Ok(1));
+        assert_eq!(write_file(&fs, &f("b.txt"), None, &m, "new", &[1]), Ok(1));
         assert_eq!(std::fs::read_to_string(f("b.txt")).unwrap(), "new and more\n");
+        // matching on other lines than the search listed: left alone
+        std::fs::write(f("a.txt"), "old\nold\n").unwrap();
+        assert_eq!(count_file(&fs, &f("a.txt"), &m, "new", &[1]), Err(Skip::Differs));
+        assert_eq!(write_file(&fs, &f("a.txt"), None, &m, "new", &[2]), Err(Skip::Differs));
+        assert_eq!(write_file(&fs, &f("a.txt"), None, &m, "new", &[1, 2]), Ok(2));
+    }
+
+    #[test]
+    fn replace_refuses_risky_patterns_and_groups() {
+        // \d is a digit here but a plain "d" in grep's patterns: the lines differ
+        let m = Matcher::new("a\\d", true, true).unwrap();
+        assert_eq!(m.lines("a1\nad\nx\na2"), [1, 4]);
+        // patterns matching empty text aren't used for replacing
+        for p in ["x*", "^", "$", "(a|)"] {
+            assert!(Matcher::new(p, true, true).unwrap().matches_empty(), "{p}");
+        }
+        assert!(!Matcher::new("x+", true, true).unwrap().matches_empty());
+        assert!(Matcher::new("", false, true).unwrap().matches_empty());
+        // groups the replacement names must exist
+        let m = Matcher::new("(\\w+)=(?P<v>\\w+)", true, true).unwrap();
+        for ok in ["$1", "$2", "${1}x", "$v", "${v}", "$$price", "cost: $", "$ 5", "a$$"] {
+            assert_eq!(m.check_with(ok), Ok(()), "{ok}");
+        }
+        for (bad, g) in [("$price", "$price"), ("$1a", "$1a"), ("$3", "$3"), ("${w}", "${w}"), ("${}", "${}"), ("x $1 $nope", "$nope")] {
+            assert_eq!(m.check_with(bad), Err(g.to_string()), "{bad}");
+        }
+        // plain text: `$` is just a dollar
+        let m = Matcher::new("price", false, true).unwrap();
+        assert_eq!(m.check_with("$price $1"), Ok(()));
+        assert_eq!(m.replace("price", "$price $1").0, "$price $1");
+    }
+
+    #[test]
+    fn byte_cap_is_noticed_and_cut_lines_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let long = "needle ".repeat(400); // 2800 bytes a line: the byte cap comes before the line cap
+        let text: String = (0..1800).map(|i| format!("{i} {long}\n")).collect();
+        std::fs::write(d.path().join("a.txt"), &text).unwrap();
+        let r = Shell::Local.run(&script(d.path().to_str().unwrap(), "needle", false, true)).unwrap();
+        assert!(r.capped);
+        let hits = parse(&r.out);
+        assert!(hits.len() < 1800 && hits.len() > 1000, "{}", hits.len());
+        // the last hit is whole
+        assert!(hits.iter().all(|h| h.text.len() == format!("{} {long}", h.line - 1).len()));
+        assert!(summary(&hits, true).starts_with("Showing the first "));
+    }
+
+    #[test]
+    fn parse_keeps_paths_inside_the_project() {
+        // a folder named "x\n.." holding outside.txt: the name ends at the NUL, not the newline
+        assert_eq!(parse("x\n../outside.txt\x001\x00hi\n"), [hit("x\n../outside.txt", 1, "hi")]);
+        assert_eq!(parse("./x\n../outside.txt\x001:hi\n"), [hit("x\n../outside.txt", 1, "hi")]);
+        // never a path leading out of the project
+        assert_eq!(parse("../o\x001\x00t\n/etc/passwd\x001\x00t\na/../../b\x001\x00t\nok\x001\x00t\n"), [hit("ok", 1, "t")]);
+        // a record cut off by the output cap is dropped
+        assert_eq!(parse("a\x001\x00x\nb\x002\x00part"), [hit("a", 1, "x")]);
+    }
+
+    #[test]
+    fn hostile_folder_names_stay_inside() {
+        for git in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("proj");
+            std::fs::create_dir_all(root.join("x\n..")).unwrap();
+            std::fs::write(d.path().join("outside.txt"), "secret\n").unwrap();
+            std::fs::write(root.join("x\n..").join("outside.txt"), "secret\n").unwrap();
+            if git {
+                assert!(Command::new("git").args(["init", "-q", "."]).current_dir(&root).status().unwrap().success());
+            }
+            let hits = run(&root, git, "secret", false, true);
+            assert_eq!(hits, [hit("x\n../outside.txt", 1, "secret")], "git {git}");
+        }
     }
 
     // ---- gated: SAFYRE_CODE_SSH_TEST=<host alias> ----
@@ -1095,15 +1323,21 @@ mod tests {
         fs.write(&format!("{root}/node_modules/m.js"), b"-rf\n").unwrap();
         let shell = Shell::Remote(conn.clone());
         for q in ["-rf", "$(x)", "`y`"] {
-            let (out, err) = shell.run(&script(&root, q, false, true)).unwrap();
-            assert_eq!(parse(&out), [hit("a:b.txt", 1, "say $(x) and `y` -rf")], "{q} {err}");
+            let r = shell.run(&script(&root, q, false, true)).unwrap();
+            assert_eq!(parse(&r.out), [hit("a:b.txt", 1, "say $(x) and `y` -rf")], "{q} {}", r.err);
         }
         for q in ["$(touch pwned)", "'; touch pwned; '", "`touch pwned`"] {
             shell.run(&script(&root, q, true, false)).unwrap();
         }
         let files = in_project(&root, &crate::jump::files_command(true), &crate::jump::files_command(false), None);
-        let (out, _) = shell.run(&files).unwrap();
-        assert_eq!(crate::jump::parse_files(&out), ["a:b.txt"]);
+        let r = shell.run(&files).unwrap();
+        assert_eq!(crate::jump::parse_files(&r.out), ["a:b.txt"]);
+        // a folder named "x\n.." beside a file outside the project
+        conn.run(&format!("cd {} && mkdir 'x
+..' && echo secret > 'x
+../outside.txt' && echo secret > ../outside.txt", sh(&root)), None).unwrap();
+        let r = shell.run(&script(&root, "secret", false, true)).unwrap();
+        assert_eq!(parse(&r.out), [hit("x\n../outside.txt", 1, "secret")]);
         let pwned = conn.run(&format!("find {} -name pwned", sh(&base)), None).unwrap();
         assert!(pwned.stdout.is_empty(), "{}", String::from_utf8_lossy(&pwned.stdout));
     }

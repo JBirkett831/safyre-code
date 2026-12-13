@@ -27,9 +27,13 @@ pub fn files_command(is_git: bool) -> String {
 }
 
 /// The paths in [`files_command`]'s output, relative, sorted, once each.
+/// Paths leading out of the project are dropped, and so is a last name
+/// cut off by the output cap (no NUL after it).
 pub fn parse_files(out: &str) -> Vec<String> {
+    let mut names: Vec<&str> = out.split('\0').collect();
+    names.pop(); // after the last NUL: nothing, or a name cut off
     let mut v: Vec<String> =
-        out.split('\0').map(|p| p.strip_prefix("./").unwrap_or(p)).filter(|p| !p.is_empty()).map(String::from).collect();
+        names.into_iter().map(|p| p.strip_prefix("./").unwrap_or(p)).filter(|p| crate::search::inside(p)).map(String::from).collect();
     v.sort();
     v.dedup();
     v
@@ -127,8 +131,11 @@ struct Inner {
     /// The project's files, relative.
     files: RefCell<Vec<String>>,
     loaded: Cell<bool>,
-    /// What the rows show, in order.
+    /// What the rows show, in order, and the query they were ranked for.
     shown: RefCell<Vec<String>>,
+    ranked_for: RefCell<String>,
+    /// The listing hit the output cap: some files are missing.
+    capped: Cell<bool>,
     /// Bumped by each refresh; older lists are dropped.
     turn: Cell<u64>,
 }
@@ -137,7 +144,7 @@ impl Jump {
     /// `parent` must live as long as the drop (never a row a refresh can free).
     pub fn new(parent: &impl IsA<gtk::Widget>, tabs: EditorTabs, root: &str, shell: Shell) -> Jump {
         let root = if root.len() > 1 { root.trim_end_matches('/') } else { root }.to_string();
-        let entry = gtk::SearchEntry::builder().placeholder_text("Go to file").width_chars(44).search_delay(0).build();
+        let entry = gtk::SearchEntry::builder().placeholder_text("Go to file").width_chars(44).search_delay(80).build();
         let status = gtk::Label::new(None);
         status.add_css_class("search-status");
         status.set_xalign(0.0);
@@ -178,6 +185,8 @@ impl Jump {
                 files: RefCell::new(Vec::new()),
                 loaded: Cell::new(false),
                 shown: RefCell::new(Vec::new()),
+                ranked_for: RefCell::new(String::new()),
+                capped: Cell::new(false),
                 turn: Cell::new(0),
             }),
         };
@@ -237,8 +246,13 @@ impl Jump {
         let me = Rc::downgrade(&self.inner);
         i.entry.connect_activate(move |_| {
             let Some(inner) = me.upgrade() else { return };
-            let n = inner.list.selected_row().map_or(0, |r| r.index().max(0) as usize);
-            Jump { inner }.open_row(n);
+            let j = Jump { inner };
+            // Enter before the typing pause: rank what is typed now
+            if *j.inner.ranked_for.borrow() != j.inner.entry.text() {
+                j.fill();
+            }
+            let n = j.inner.list.selected_row().map_or(0, |r| r.index().max(0) as usize);
+            j.open_row(n);
         });
         let me = Rc::downgrade(&self.inner);
         i.entry.connect_stop_search(move |_| {
@@ -293,11 +307,12 @@ impl Jump {
                     return;
                 }
                 match r {
-                    Ok((out, err)) => {
-                        if !err.is_empty() {
-                            eprintln!("safyre-code: listing files: {err}");
+                    Ok(reply) => {
+                        if !reply.err.is_empty() {
+                            eprintln!("safyre-code: listing files: {}", reply.err);
                         }
-                        *inner.files.borrow_mut() = parse_files(&out);
+                        *inner.files.borrow_mut() = parse_files(&reply.out);
+                        inner.capped.set(reply.capped);
                         inner.loaded.set(true);
                     }
                     Err(e) => {
@@ -347,6 +362,8 @@ impl Jump {
             Some("No files here")
         } else if ranked.is_empty() {
             Some("No file matches")
+        } else if i.capped.get() {
+            Some("Too many files to list them all — some are missing here")
         } else {
             None
         };
@@ -354,11 +371,12 @@ impl Jump {
         i.status.set_text(note.unwrap_or(""));
         drop(files);
         *i.shown.borrow_mut() = shown;
+        *i.ranked_for.borrow_mut() = i.entry.text().to_string();
     }
 
     fn open_row(&self, n: usize) {
         let i = &self.inner;
-        let Some(rel) = i.shown.borrow().get(n).cloned() else { return };
+        let Some(rel) = i.shown.borrow().get(n).cloned().filter(|r| crate::search::inside(r)) else { return };
         match i.tabs.open(&join(&i.root, &rel)) {
             Ok(()) => i.pop.popdown(),
             Err(e) => {
@@ -400,6 +418,12 @@ mod tests {
         // spaces in the query are ignored; empty query: everything, in order
         assert_eq!(ranked("win rs", &["src/window.rs"]), ["src/window.rs"]);
         assert_eq!(ranked("", &["b", "a"]), ["b", "a"]);
+    }
+
+    #[test]
+    fn parse_files_keeps_paths_inside_and_drops_a_cut_off_name() {
+        assert_eq!(parse_files("a\0../b\0/etc/x\0d/../../e\0x\n..\0c\0par"), ["a", "c", "x\n.."]);
+        assert_eq!(parse_files("./a\0"), ["a"]);
     }
 
     #[test]
