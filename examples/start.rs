@@ -17,6 +17,7 @@
 //!   windows            print the open windows' titles
 //!   start              what starting Safyre Code again does (show the start drop)
 //!   close <title>      close the window whose title starts with this
+//!   status <text>      show a status line on the page in front (as an error)
 
 mod common;
 
@@ -111,6 +112,10 @@ fn commands(app: &gtk::Application, shared: &Shared) {
                         }
                     }
                 }
+                "status" => match safyre_code::start::current() {
+                    Some(d) => d.set_status(Some(arg), true),
+                    None => eprintln!("no start drop"),
+                },
                 "start" => {
                     safyre_code::start::show(&app, &shared);
                 }

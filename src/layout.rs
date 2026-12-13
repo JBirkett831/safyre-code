@@ -36,6 +36,8 @@ pub const SEARCH_W: f64 = 420.0;
 pub const BUTTONS_H: f64 = 40.0;
 pub const BUTTONS_W: f64 = 420.0;
 pub const BUTTONS_MIN_W: f64 = 300.0;
+/// Height of the start drop's status line.
+pub const STATUS_H: f64 = 24.0;
 pub const START_BEAD_R: f64 = 26.0;
 /// Height of a project bead's name under it.
 pub const LABEL_H: f64 = 20.0;
@@ -46,6 +48,10 @@ pub const START_PITCH: f64 = 2.0 * START_BEAD_R + 28.0;
 /// middle row); the terminal's.
 const BAR_WANT: f64 = 0.7;
 const TERM_WANT: f64 = 0.6;
+/// The code pane's share of the middle row that side panes give way to.
+pub const CODE_SHARE: f64 = 0.45;
+/// The middle row's share of the height under the bar that the terminal leaves it.
+pub const MID_SHARE: f64 = 0.55;
 
 /// The AI panel: none (no tool here), shown, hidden (Super+L), or minimized to a bead.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,6 +112,8 @@ pub struct StartLayout {
     /// The space between search and buttons the beads use; when `scroll`,
     /// a scrolled list of the projects goes here instead.
     pub bead_area: Rect,
+    /// The status line over the buttons, when one was asked for.
+    pub status: Option<Rect>,
     pub buttons: Rect,
     /// More projects than places: `beads` holds the first ones only.
     pub scroll: bool,
@@ -301,7 +309,9 @@ struct Panes {
 /// (down to `MIN_TERM_H`) when it doesn't fit; None when even that doesn't.
 fn terminal(f: &Frame, mid_top: f64, asked_h: f64) -> Option<Rect> {
     let want = (TERM_WANT * 2.0 * f.safe.a).max(MIN_TERM_W);
-    let limit = mid_top + MIN_MID_H + GAP;
+    // the middle row keeps `MID_SHARE` of the height under the bar
+    let usable = (f.bottom() - mid_top).max(0.0);
+    let limit = mid_top + MIN_MID_H.max(MID_SHARE * usable - GAP) + GAP;
     let mut th = asked_h;
     loop {
         let mut best: Option<(f64, f64)> = None;
@@ -338,8 +348,11 @@ fn terminal(f: &Frame, mid_top: f64, asked_h: f64) -> Option<Rect> {
 /// `ask`, and whether all of it got its minimum room.
 fn panes(f: &Frame, bar: Rect, i: &ProjectInput, ask: Asked) -> (Panes, bool) {
     let mid_top = bar.y + bar.h + GAP;
+    // The middle row comes first: the terminal leaves it `MID_SHARE` of the height.
+    let usable = (f.bottom() - mid_top).max(0.0);
+    let term_cap = ((1.0 - MID_SHARE) * usable - GAP).max(MIN_TERM_H);
     let term = if ask.term {
-        terminal(f, mid_top, size(i.term_h, MIN_TERM_H))
+        terminal(f, mid_top, size(i.term_h, MIN_TERM_H).min(term_cap))
     } else {
         None
     };
@@ -364,10 +377,11 @@ fn panes(f: &Frame, bar: Rect, i: &ProjectInput, ask: Asked) -> (Panes, bool) {
     fits &= mid_h >= MIN_MID_H && row_w >= MIN_CODE_W + gaps + slot + mf + ma;
 
     // Side panes at the user's sizes, given back toward their minimums when
-    // the code pane would get less than `MIN_CODE_W`.
+    // the code pane would get less than `CODE_SHARE` of the row (at least
+    // `MIN_CODE_W`): the code is what the drop is for.
     let mut fw = if files { size(i.files_w, mf) } else { 0.0 };
     let mut aw = if ai { size(i.ai_w, ma) } else { 0.0 };
-    let room = (row_w - MIN_CODE_W - gaps - slot).max(0.0);
+    let room = (row_w - MIN_CODE_W.max(CODE_SHARE * row_w) - gaps - slot).max(0.0);
     if fw + aw > room {
         let slack = (fw - mf) + (aw - ma);
         let k = if slack > 0.0 {
@@ -464,103 +478,144 @@ pub fn project(i: &ProjectInput) -> ProjectLayout {
     }
 }
 
-/// The start drop: title and search near the top, Open folder… / Connect to
-/// server… near the bottom, project beads in rows between them, each row as
-/// wide as the curve allows there.
+/// The start drop with no status line (see [`start_with`]).
 pub fn start(w: f64, h: f64, outline: Outline, beads: usize) -> StartLayout {
+    start_with(w, h, outline, beads, false)
+}
+
+/// The start drop: title, search, project bead rows, the status line (when
+/// `status`) and Open folder… / Connect to server…, as one group centred in
+/// the drop, so the beads use its widest middle rows. When the projects need
+/// more rows than a centred group has room for, the title goes to the top,
+/// the buttons to the bottom and the rows fill the space between (scrolling
+/// when even that is not enough).
+pub fn start_with(w: f64, h: f64, outline: Outline, beads: usize, status: bool) -> StartLayout {
     let f = Frame::new(&outline, w, h);
+    let row_h = 2.0 * START_BEAD_R + LABEL_H;
+    let foot = if status { STATUS_H + GAP } else { 0.0 };
+    let head = TITLE_H + GAP + SEARCH_H + GAP;
+    let tail = GAP + foot + BUTTONS_H;
+    for rows in 1..=64usize {
+        let area_h = rows as f64 * row_h + (rows - 1) as f64 * GAP;
+        let total = head + area_h + tail;
+        let top = f.cy - total / 2.0;
+        if top < f.top() - 1e-9 || top + total > f.bottom() + 1e-9 {
+            break;
+        }
+        let area_top = top + head;
+        let l = start_parts(&f, top, area_top, area_top + area_h, beads, status);
+        if l.title.w < TITLE_MIN_W || l.buttons.w < BUTTONS_MIN_W {
+            continue;
+        }
+        if !l.scroll {
+            return l;
+        }
+    }
+    // Too many for a centred group: title at the top, buttons at the bottom.
     let title_top = f
         .tops_down(TITLE_H)
         .take_while(|&t| t + TITLE_H / 2.0 <= f.cy)
         .find(|&t| f.width(t, t + TITLE_H) >= TITLE_MIN_W)
         .unwrap_or(f.top());
-    let title = f.band(title_top, TITLE_H, TITLE_W);
-    let search = f.band(title_top + TITLE_H + GAP, SEARCH_H, SEARCH_W);
-    let area_top = search.y + SEARCH_H + GAP;
+    let area_top = title_top + head;
     let buttons_top = f
         .tops_up(BUTTONS_H)
-        .take_while(|&t| t >= area_top + GAP)
+        .take_while(|&t| t >= area_top + GAP + foot)
         .find(|&t| f.width(t, t + BUTTONS_H) >= BUTTONS_MIN_W)
-        .unwrap_or(area_top + GAP);
-    let buttons = f.band(buttons_top, BUTTONS_H, BUTTONS_W);
-    let area_bottom = buttons_top - GAP;
-    let bead_area = f.band(area_top, (area_bottom - area_top).max(0.0), f64::INFINITY);
+        .unwrap_or(area_top + GAP + foot);
+    start_parts(&f, title_top, area_top, buttons_top - GAP - foot, beads, status)
+}
 
+/// The start drop's parts for a title at `top` and bead rows from `area_top`
+/// to `area_bottom` (status line and buttons below that).
+fn start_parts(f: &Frame, top: f64, area_top: f64, area_bottom: f64, beads: usize, status: bool) -> StartLayout {
     let r = START_BEAD_R;
     let row_h = 2.0 * r + LABEL_H;
-    let mut placed = Vec::new();
+    let title = f.band(top, TITLE_H, TITLE_W);
+    let search = f.band(top + TITLE_H + GAP, SEARCH_H, SEARCH_W);
+    let bead_area = f.band(area_top, (area_bottom - area_top).max(0.0), f64::INFINITY);
+    // Each row's room, then the beads shared out evenly (the widest middle
+    // rows take what doesn't divide), so no row is left empty under full ones.
+    let mut tops = Vec::new();
     let mut y = area_top;
-    while y + row_h <= area_bottom + 1e-9 && placed.len() < beads {
-        let per = (f.width(y, y + row_h) / START_PITCH).floor() as usize;
-        let k = per.min(beads - placed.len());
+    while y + row_h <= area_bottom + 1e-9 && tops.len() < 256 {
+        tops.push(y);
+        y += row_h + GAP;
+    }
+    let caps: Vec<usize> = tops.iter().map(|&t| (f.width(t, t + row_h) / START_PITCH).floor() as usize).collect();
+    let used = caps.iter().filter(|&&c| c > 0).count().max(1);
+    let even = beads.div_ceil(used);
+    let mut counts: Vec<usize> = caps.iter().map(|&c| c.min(even)).collect();
+    let mut left = beads.saturating_sub(counts.iter().sum());
+    let mut order: Vec<usize> = (0..caps.len()).collect();
+    order.sort_by_key(|&j| std::cmp::Reverse(caps[j]));
+    for j in order {
+        let more = (caps[j] - counts[j]).min(left);
+        counts[j] += more;
+        left -= more;
+    }
+    // Rows from the top; when fewer beads than room, trim from the last rows.
+    let mut over = counts.iter().sum::<usize>().saturating_sub(beads);
+    for c in counts.iter_mut().rev() {
+        let less = (*c).min(over);
+        *c -= less;
+        over -= less;
+    }
+    let mut placed = Vec::new();
+    for (&t, &k) in tops.iter().zip(&counts) {
         let left = f.cx - k as f64 * START_PITCH / 2.0 + START_PITCH / 2.0;
         placed.extend((0..k).map(|j| Circle {
             x: left + j as f64 * START_PITCH,
-            y: y + r,
+            y: t + r,
             r,
         }));
-        y += row_h + GAP;
     }
-    // Rows that don't fill the space sit in its middle, where the curve
-    // allows (a lower row may be narrower than its beads near the bottom).
-    let block_bottom = y - GAP;
-    if !placed.is_empty() && block_bottom < area_bottom {
-        let rows = |off: f64| {
-            let mut ok = true;
-            let mut row_top = area_top;
-            let mut i = 0;
-            while i < placed.len() {
-                let k = placed[i..].iter().take_while(|c| (c.y - placed[i].y).abs() < 1e-9).count();
-                ok &= f.width(row_top + off, row_top + off + row_h) >= k as f64 * START_PITCH;
-                i += k;
-                row_top += row_h + GAP;
-            }
-            ok
-        };
-        let mut off = ((area_bottom - block_bottom) / 2.0).floor();
-        while off > 0.0 && !rows(off) {
-            off = (off - 4.0).max(0.0);
-        }
-        for c in &mut placed {
-            c.y += off;
-        }
-    }
+    let status = status.then(|| f.band(area_bottom + GAP, STATUS_H, BUTTONS_W));
+    let foot = if status.is_some() { STATUS_H + GAP } else { 0.0 };
     StartLayout {
         title,
         search,
         scroll: placed.len() < beads,
         beads: placed,
         bead_area,
-        buttons,
+        status,
+        buttons: f.band(area_bottom + GAP + foot, BUTTONS_H, BUTTONS_W),
     }
 }
 
 /// The biggest centred rectangle inside the drop (for pages laid out as
-/// plain boxes, e.g. the start drop's server pages).
-pub fn inset(w: f64, h: f64, outline: Outline) -> Rect {
+/// plain boxes, e.g. the start drop's server pages) and, when `status`, a
+/// status line under it.
+pub fn inset(w: f64, h: f64, outline: Outline, status: bool) -> (Rect, Option<Rect>) {
     let f = Frame::new(&outline, w, h);
-    let mut best = Rect {
-        x: f.cx,
-        y: f.cy,
-        w: 0.0,
-        h: 0.0,
-    };
+    let foot = if status { STATUS_H + GAP } else { 0.0 };
+    let mut best = (
+        Rect {
+            x: f.cx,
+            y: f.cy,
+            w: 0.0,
+            h: 0.0,
+        },
+        None,
+    );
     let half = f.safe.b;
     for k in 1..=64 {
         let hh = half * f64::from(k) / 64.0;
-        let r = f.band(f.cy - hh, 2.0 * hh, f64::INFINITY);
-        if r.w * r.h > best.w * best.h {
-            best = r;
+        let band = f.band(f.cy - hh, 2.0 * hh, f64::INFINITY);
+        let page = Rect {
+            h: (band.h - foot).max(0.0),
+            ..band
+        };
+        if page.w * page.h > best.0.w * best.0.h {
+            let line = status.then_some(Rect {
+                y: page.y + page.h + GAP,
+                h: STATUS_H,
+                ..page
+            });
+            best = (page, line);
         }
     }
     best
-}
-
-/// A line `h` high just above `above` (e.g. a status line over the start
-/// drop's buttons), as wide as the curve allows up to `want`.
-pub fn line_above(w: f64, h: f64, outline: Outline, above: Rect, line_h: f64, want: f64) -> Rect {
-    let f = Frame::new(&outline, w, h);
-    f.band((above.y - GAP - line_h).max(f.top()), line_h, want)
 }
 
 #[cfg(test)]
@@ -769,6 +824,32 @@ mod tests {
     }
 
     #[test]
+    fn code_pane_gets_its_share() {
+        // meniscus's default drop, with wide side panes asked for
+        let (w, h) = (1139.0, 712.0);
+        let i = ProjectInput {
+            w,
+            h,
+            outline: Outline { a: 533.5, b: 356.0, n: 2.0 },
+            files_w: 300.0,
+            ai_w: 380.0,
+            ..input(Outline::inscribed(w, h))
+        };
+        let l = project(&i);
+        let (f, a) = (l.files.expect("files"), l.ai.expect("ai"));
+        let row = (a.x + a.w) - f.x;
+        assert!(l.code.w >= CODE_SHARE * row - 1e-6, "{l:?}");
+        assert!(f.w >= MIN_FILES_W && a.w >= MIN_AI_W, "{l:?}");
+        all_inside(&i, &l);
+        // a tall terminal asked for leaves the middle row its share
+        let t = project(&ProjectInput { term_h: 600.0, ..i });
+        let term = t.term.expect("terminal");
+        let bottom = h / 2.0 + 356.0 - MARGIN;
+        assert!(t.code.h >= MID_SHARE * (bottom - t.code.y) - 2.0 * GAP, "{t:?}");
+        assert!(term.h < 600.0);
+    }
+
+    #[test]
     fn minimized_ai_gives_code_the_space() {
         for o in [
             Outline {
@@ -789,9 +870,14 @@ mod tests {
             });
             let bead = min.ai_bead.expect("bead");
             assert!(min.ai.is_none());
-            assert_eq!(shown.ai.unwrap().w, 380.0);
+            // The room the AI pane took (as shown, clamped) goes to the
+            // code pane, less the bead (files may take back some of what
+            // they gave the code pane).
+            let ai_w = shown.ai.unwrap().w;
+            let fw = |l: &ProjectLayout| l.files.map_or(0.0, |r| r.w);
+            assert!(min.code.w > shown.code.w, "{shown:?} {min:?}");
             assert!(
-                min.code.w - shown.code.w >= 380.0 - 2.0 * bead.r - 1e-9,
+                (min.code.w + fw(&min)) - (shown.code.w + fw(&shown)) >= ai_w - 2.0 * bead.r - 1e-6,
                 "{shown:?} {min:?}"
             );
             // Bead: right of the code pane, vertically in the middle row.
@@ -900,17 +986,18 @@ mod tests {
             },
             &s,
         );
-        // ...and back to the user's sizes when room returns.
+        // ...and back to the user's sizes when room returns (sizes that
+        // leave the code pane its share).
         let i = ProjectInput {
-            files_w: 260.0,
-            ai_w: 300.0,
+            files_w: 200.0,
+            ai_w: 260.0,
             term_h: 180.0,
             ..input(big)
         };
         let b = project(&i);
         assert_eq!(
             (b.files.unwrap().w, b.ai.unwrap().w, b.term.unwrap().h),
-            (260.0, 300.0, 180.0)
+            (200.0, 260.0, 180.0)
         );
         // Too small sizes come up to the minimums.
         let tiny = project(&ProjectInput {
@@ -1060,20 +1147,68 @@ mod tests {
         assert!(first < widest, "{l:?}");
     }
 
+    fn cell(c: &Circle) -> Rect {
+        Rect {
+            x: c.x - START_PITCH / 2.0,
+            y: c.y - c.r,
+            w: START_PITCH,
+            h: 2.0 * c.r + LABEL_H,
+        }
+    }
+
     #[test]
-    fn inset_and_status_line_inside() {
-        for o in [
-            Outline::inscribed(760.0, 520.0),
-            Outline { a: 380.0, b: 260.0, n: 4.0 },
-            Outline { a: 380.0, b: 260.0, n: 2.0 },
+    fn status_line_covers_nothing() {
+        let drops = [
+            (760.0, 520.0, Outline::inscribed(760.0, 520.0)),
+            (760.0, 520.0, Outline { a: 380.0, b: 260.0, n: 4.0 }),
+            (560.0, 560.0, Outline { a: 280.0, b: 280.0, n: 2.0 }),
+            (1139.0, 712.0, Outline { a: 532.8, b: 356.0, n: 2.0 }),
+        ];
+        for (w, h, o) in drops {
+            for status in [false, true] {
+                let (page, line) = inset(w, h, o, status);
+                assert!(rect_inside(&o, w, h, &page), "{o:?} {page:?}");
+                assert!(page.w > 200.0 && page.h > 150.0, "{o:?} {page:?}");
+                assert_eq!(line.is_some(), status);
+                if let Some(l) = line {
+                    assert!(rect_inside(&o, w, h, &l), "{o:?} {l:?}");
+                    assert!(!overlap(&l, &page), "{l:?} {page:?}");
+                }
+            }
+            for n in [0, 3, 12, 40, 80] {
+                let l = start_with(w, h, o, n, true);
+                let s = l.status.expect("status line");
+                assert!(rect_inside(&o, w, h, &s), "{o:?} {n} {l:?}");
+                assert!(s.w >= BUTTONS_MIN_W, "{o:?} {n} {l:?}");
+                for r in [l.title, l.search, l.bead_area, l.buttons] {
+                    assert!(!overlap(&s, &r), "{o:?} {n}: status over {r:?}");
+                    assert!(rect_inside(&o, w, h, &r), "{o:?} {n}: {r:?}");
+                }
+                for c in &l.beads {
+                    assert!(!overlap(&s, &cell(c)), "{o:?} {n}: status over {c:?}");
+                }
+                assert!(start_with(w, h, o, n, false).status.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn start_group_centred() {
+        for (w, h, o) in [
+            (1139.0, 712.0, Outline { a: 532.8, b: 356.0, n: 2.0 }),
+            (560.0, 560.0, Outline { a: 280.0, b: 280.0, n: 2.0 }),
+            (760.0, 520.0, Outline { a: 380.0, b: 260.0, n: 4.0 }),
         ] {
-            let r = inset(760.0, 520.0, o);
-            assert!(rect_inside(&o, 760.0, 520.0, &r), "{o:?} {r:?}");
-            assert!(r.w > 200.0 && r.h > 150.0, "{o:?} {r:?}");
-            let s = start(760.0, 520.0, o, 3);
-            let l = line_above(760.0, 520.0, o, s.buttons, 24.0, 420.0);
-            assert!(rect_inside(&o, 760.0, 520.0, &l), "{o:?} {l:?}");
-            assert!(l.y + l.h <= s.buttons.y);
+            for n in [0, 1, 5, 12] {
+                let l = start(w, h, o, n);
+                assert!(!l.scroll, "{o:?} {n}");
+                assert_eq!(l.beads.len(), n);
+                let above = l.title.y;
+                let below = h - (l.buttons.y + l.buttons.h);
+                assert!((above - below).abs() <= 2.0, "{o:?} {n}: {above} vs {below}");
+                // no big empty gap: the rows end right above the buttons
+                assert!(l.buttons.y - (l.bead_area.y + l.bead_area.h) <= GAP + 1e-9, "{l:?}");
+            }
         }
     }
 

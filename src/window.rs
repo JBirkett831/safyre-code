@@ -150,8 +150,9 @@ struct Inner {
     ai_bead: gtk::Box,
     /// The gaps right of files, left of Claude and above the terminal: drag to resize.
     dividers: [gtk::Box; 3],
-    /// The layout last placed (for drags and the tab name).
+    /// The layout last placed, and what it was asked (for drags and the tab name).
     last: RefCell<Option<ProjectLayout>>,
+    last_input: Cell<Option<ProjectInput>>,
     /// A divider drag: which one, and the pane size when it started.
     dragging: Cell<Option<(Pane, f64)>>,
     run: gtk::Button,
@@ -220,8 +221,10 @@ impl ProjectWindow {
         }
         let run = gtk::Button::with_label("▶");
         run.set_tooltip_text(Some("Run this project. Right-click for more."));
+        run.update_property(&[gtk::accessible::Property::Label("Run")]);
         let preview = gtk::Button::with_label("⟳");
         preview.set_tooltip_text(Some("Preview the site"));
+        preview.update_property(&[gtk::accessible::Property::Label("Preview")]);
         for b in [&run, &preview] {
             b.add_css_class("bar-button");
             controls.append(b);
@@ -251,6 +254,7 @@ impl ProjectWindow {
         let tab_x = gtk::Button::with_label("×");
         tab_x.add_css_class("tab-close");
         tab_x.set_tooltip_text(Some("Close this file"));
+        tab_x.update_property(&[gtk::accessible::Property::Label("Close this file")]);
         let tab_name = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         tab_name.add_css_class("tab-name");
         // a long name in a narrow code pane is cut at the pill's edge
@@ -260,6 +264,7 @@ impl ProjectWindow {
         let ai_bead = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         ai_bead.add_css_class("ai-bead");
         ai_bead.set_tooltip_text(Some("Not enough room for the AI panel. Make the window bigger."));
+        ai_bead.update_property(&[gtk::accessible::Property::Label("AI panel (not enough room)")]);
         let dividers = [("col-resize", "files"), ("col-resize", "ai"), ("row-resize", "terminal")].map(|(cursor, what)| {
             let d = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             d.add_css_class("divider");
@@ -360,6 +365,7 @@ impl ProjectWindow {
                 ai_bead,
                 dividers,
                 last: RefCell::new(None),
+                last_input: Cell::new(None),
                 dragging: Cell::new(None),
                 run,
                 preview,
@@ -684,7 +690,7 @@ impl ProjectWindow {
         };
         let beads = i.beads.borrow().clone();
         let selected = i.tabs.current().filter(|&n| n < beads.len());
-        let l = layout::project(&ProjectInput {
+        let input = ProjectInput {
             w,
             h,
             outline,
@@ -696,7 +702,9 @@ impl ProjectWindow {
             term: p.shown[Pane::Terminal as usize],
             tabs: beads.len(),
             selected,
-        });
+        };
+        let l = layout::project(&input);
+        i.last_input.set(Some(input));
         let mut out: Vec<(gtk::Widget, Rect)> = vec![(i.bar.clone().upcast(), l.bar), (i.editor.clone().upcast(), l.code)];
         let panes = [(Pane::Files, l.files), (Pane::Terminal, l.term), (Pane::Claude, l.ai)];
         for (pane, r) in panes {
@@ -765,6 +773,13 @@ impl ProjectWindow {
                 b.add_css_class("unsaved");
             }
             b.set_tooltip_text(Some(name));
+            let what = match (current == Some(n), *unsaved) {
+                (true, true) => format!("{name}, open in front, not saved"),
+                (true, false) => format!("{name}, open in front"),
+                (false, true) => format!("{name}, not saved"),
+                (false, false) => name.clone(),
+            };
+            b.update_property(&[gtk::accessible::Property::Label(&what)]);
             let tabs = i.tabs.clone();
             b.connect_clicked(move |_| tabs.select(n));
             // middle-click closes
@@ -829,7 +844,23 @@ impl ProjectWindow {
                 Pane::Claude => (start - dx, layout::MIN_AI_W),
                 Pane::Terminal => (start - dy, layout::MIN_TERM_H),
             };
-            let px = size.clamp(min, 4000.0).round() as i32;
+            let mut size = size.clamp(min, 4000.0);
+            // keep the size the layout will show, so dragging back moves at once
+            if let Some(mut inp) = inner.last_input.get() {
+                match pane {
+                    Pane::Files => inp.files_w = size,
+                    Pane::Claude => inp.ai_w = size,
+                    Pane::Terminal => inp.term_h = size,
+                }
+                let l = layout::project(&inp);
+                let shown = match pane {
+                    Pane::Files => l.files.map(|r| r.w),
+                    Pane::Claude => l.ai.map(|r| r.w),
+                    Pane::Terminal => l.term.map(|r| r.h),
+                };
+                size = shown.unwrap_or(size);
+            }
+            let px = size.round() as i32;
             {
                 let mut p = inner.panes.borrow_mut();
                 match pane {

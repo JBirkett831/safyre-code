@@ -101,6 +101,11 @@ pub fn show(app: &gtk::Application, shared: &Shared) -> StartDrop {
     d
 }
 
+/// The start drop showing now, if any (as it is: no page change).
+pub fn current() -> Option<StartDrop> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
 /// A start drop that may have been closed.
 #[derive(Clone)]
 pub struct WeakDrop(std::rc::Weak<Inner>);
@@ -201,20 +206,6 @@ impl StartDrop {
         root.add_css_class("start");
         root.add(&stack);
         root.add(&status);
-        {
-            let (st, status) = (stack.clone(), status.clone());
-            root.set_placer(move |w, h, o| {
-                let all = Rect { x: 0.0, y: 0.0, w, h };
-                let mut out = vec![(st.clone().upcast(), all)];
-                if status.is_visible() {
-                    let buttons = layout::start(w, h, o, 0).buttons;
-                    let (_, nat, _, _) = status.measure(gtk::Orientation::Horizontal, -1);
-                    let want = (f64::from(nat) + 2.0).min(layout::BUTTONS_W);
-                    out.push((status.clone().upcast(), layout::line_above(w, h, o, buttons, STATUS_H, want)));
-                }
-                out
-            });
-        }
 
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -245,6 +236,11 @@ impl StartDrop {
                 beads: RefCell::new(Vec::new()),
             }),
         };
+        let w = d.downgrade();
+        root.set_placer(move |width, height, o| match w.upgrade() {
+            Some(d) => d.place_root(width, height, o),
+            None => Vec::new(),
+        });
         let (w, parts) = (d.downgrade(), (handle, search.clone(), row));
         projects.set_placer(move |width, height, o| match w.upgrade() {
             Some(d) => d.place_projects(width, height, o, &parts),
@@ -282,6 +278,7 @@ impl StartDrop {
         stack.connect_visible_child_name_notify(move |st| {
             if let Some(d) = w.upgrade() {
                 let on = st.visible_child_name().as_deref() == Some("projects");
+                d.inner.root.queue_allocate();
                 d.inner.search.set_key_capture_widget(on.then_some(&d.inner.window));
             }
         });
@@ -318,11 +315,45 @@ impl StartDrop {
         }
     }
 
+    /// The pages fill the drop; the status line goes where the page in front
+    /// left room for it (as narrow as its text).
+    fn place_root(&self, w: f64, h: f64, o: Outline) -> Vec<(gtk::Widget, Rect)> {
+        let i = &self.inner;
+        let mut out = vec![(i.stack.clone().upcast(), Rect { x: 0.0, y: 0.0, w, h })];
+        if i.status.is_visible() {
+            let line = if i.stack.visible_child_name().as_deref() == Some("projects") {
+                layout::start_with(w, h, o, i.placed.borrow().len(), true).status
+            } else {
+                layout::inset(w, h, o, true).1
+            };
+            if let Some(r) = line {
+                let (_, nat, _, _) = i.status.measure(gtk::Orientation::Horizontal, -1);
+                let pw = (f64::from(nat) + 2.0).min(r.w);
+                out.push((i.status.clone().upcast(), Rect { x: r.x + (r.w - pw) / 2.0, w: pw, ..r }));
+            }
+        }
+        out
+    }
+
+    /// Lay every page out again (the status line came or went).
+    fn relayout(&self) {
+        self.inner.root.queue_allocate();
+        let mut c = self.inner.stack.first_child();
+        while let Some(page) = c {
+            page.queue_allocate();
+            if let Some(inner) = page.first_child() {
+                inner.queue_allocate();
+            }
+            c = page.next_sibling();
+        }
+        self.inner.page.queue_allocate();
+    }
+
     /// The projects page: title, search, beads and buttons from `layout::start`.
     fn place_projects(&self, w: f64, h: f64, o: Outline, parts: &(gtk::WindowHandle, gtk::SearchEntry, gtk::Box)) -> Vec<(gtk::Widget, Rect)> {
         let i = &self.inner;
         let placed = i.placed.borrow();
-        let l = layout::start(w, h, o, placed.len());
+        let l = layout::start_with(w, h, o, placed.len(), i.status.is_visible());
         let mut out: Vec<(gtk::Widget, Rect)> =
             vec![(parts.0.clone().upcast(), l.title), (parts.1.clone().upcast(), l.search), (parts.2.clone().upcast(), l.buttons)];
         if i.empty.is_visible() {
@@ -367,7 +398,8 @@ impl StartDrop {
         let page = page.clone().upcast::<gtk::Widget>();
         let inset = Place::new({
             let page = page.clone();
-            move |w, h, o| vec![(page.clone(), layout::inset(w, h, o))]
+            let status = self.inner.status.clone();
+            move |w, h, o| vec![(page.clone(), layout::inset(w, h, o, status.is_visible()).0)]
         });
         inset.add(&page);
         if let Some(o) = self.inner.outline.get() {
@@ -403,7 +435,7 @@ impl StartDrop {
         let l = &self.inner.status;
         l.set_text(text.unwrap_or(""));
         l.set_visible(text.is_some());
-        self.inner.root.queue_allocate();
+        self.relayout();
         if error {
             l.add_css_class("bad");
         } else {
@@ -640,9 +672,6 @@ pub fn bead_button(name: &str, sub: Option<&str>) -> gtk::Button {
     b.add_css_class("project-bead");
     b
 }
-
-/// Height of the status line over the buttons.
-const STATUS_H: f64 = 24.0;
 
 /// A project bead for the start drop's rows: the orb (`START_BEAD_R`) and one
 /// line under it (`LABEL_H`). The host or "Not found" is in the tooltip

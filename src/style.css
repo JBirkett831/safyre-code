@@ -39,6 +39,8 @@ window.safyre-code button.bar-button:hover { background: rgba(0, 0, 0, 0.07); }
 window.safyre-code.dark button.bar-button { color: #eee; }
 window.safyre-code.dark button.bar-button:hover { background: rgba(255, 255, 255, 0.12); }
 window.safyre-code button.bar-button.running { background: rgba(224, 166, 58, 0.30); }
+@keyframes safyre-busy { from { opacity: 1; } to { opacity: 0.35; } }
+window.safyre-code button.bar-button.busy { animation: safyre-busy 0.8s ease-in-out infinite alternate; }
 /* tab beads: SafNet's glass beads; the file in front is blue glass */
 window.safyre-code button.tab-bead {
   min-width: 0; min-height: 0; padding: 0; border-radius: 999px;

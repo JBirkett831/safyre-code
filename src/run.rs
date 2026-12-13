@@ -833,6 +833,12 @@ impl Run {
         } else {
             i.button.remove_css_class("running");
         }
+        // starting, installing, waiting for the server: ▶ pulses
+        if matches!(s, State::Checking | State::Installing | State::Reconnecting) {
+            i.button.add_css_class("busy");
+        } else {
+            i.button.remove_css_class("busy");
+        }
         // a server session can be stopped with no Run tab attached, or after
         // its program ended (stopping one that is gone does no harm)
         i.stop_item.set_sensitive(i.pid.get().is_some() || i.conn.is_some());
