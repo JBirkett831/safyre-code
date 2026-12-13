@@ -204,6 +204,11 @@ impl EditorTabs {
         self.tabs().iter().any(|t| t.model.borrow().is_dirty())
     }
 
+    /// Stamp of the disk file the tab last read or wrote (None: no such tab).
+    pub fn loaded_stamp(&self, path: &str) -> Option<Stamp> {
+        self.tab(path).map(|t| t.model.borrow().loaded)
+    }
+
     /// Whether this tab holds edits not yet on disk.
     pub fn is_unsaved(&self, path: &str) -> bool {
         self.tab(path).is_some_and(|t| t.model.borrow().is_dirty())
@@ -248,6 +253,14 @@ impl EditorTabs {
     pub fn flush(&self) {
         for t in self.tabs() {
             self.flush_tab(&t, false);
+        }
+    }
+
+    /// Like [`EditorTabs::flush`], but also tabs waiting to retry a failed
+    /// save (the server answers again).
+    pub fn flush_now(&self) {
+        for t in self.tabs() {
+            self.flush_tab(&t, true);
         }
     }
 

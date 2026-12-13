@@ -12,4 +12,5 @@ pub mod ssh;
 pub mod start;
 pub mod style;
 pub mod tree;
+pub mod watch;
 pub mod window;

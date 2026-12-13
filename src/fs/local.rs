@@ -85,6 +85,15 @@ impl ProjectFs for LocalFs {
         let mut newest = since;
         let mut stack = vec![std::path::PathBuf::from(root)];
         while let Some(d) = stack.pop() {
+            // a folder whose entries changed (made, deleted, renamed inside)
+            if let Ok(m) = fs::metadata(&d) {
+                let s = Stamp { mtime_ns: stamp_of(&m).mtime_ns, size: 0 };
+                if s > since {
+                    let p = d.to_string_lossy();
+                    changed.push(format!("{}/", p.trim_end_matches('/')));
+                    newest = newest.max(s);
+                }
+            }
             let Ok(rd) = fs::read_dir(&d) else { continue };
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
@@ -221,7 +230,8 @@ mod tests {
         fs::write(r.join("node_modules/b.js"), "b").unwrap();
         let zero = Stamp { mtime_ns: 0, size: 0 };
         let (c, newest) = LocalFs.changed_since(&s(r), zero).unwrap();
-        assert_eq!(c, vec![s(&r.join("src/a.rs"))]);
+        // folders whose entries changed end in /
+        assert_eq!(c, vec![format!("{}/", s(r)), format!("{}/", s(&r.join("src"))), s(&r.join("src/a.rs"))]);
         assert!(newest > zero);
         let (c2, n2) = LocalFs.changed_since(&s(r), newest).unwrap();
         assert!(c2.is_empty());

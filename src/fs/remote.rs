@@ -151,9 +151,10 @@ pub(crate) fn changed_script(root: &str, since: Stamp) -> String {
     let prune = SKIP.iter().map(|n| format!("-name {}", sh(n))).collect::<Vec<_>>().join(" -o ");
     // -mindepth 1: a project root that is itself named build/dist/... is still scanned.
     // find exits 1 for unreadable sub-folders (partial result is fine); anything worse fails.
+    // Folders whose entries changed come out with a trailing / (the root too).
     framed(&format!(
-        "[ -d {r} ] && [ -r {r} ] && [ -x {r} ] || exit 1; date +%s.%N; find {r} -mindepth 1 \\( -type d \\( {prune} \\) -prune \\) -o -type f -newermt @{} -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e",
-        secs_arg(since),
+        "[ -d {r} ] && [ -r {r} ] && [ -x {r} ] || exit 1; date +%s.%N; find {r} -maxdepth 0 -newermt @{t} -printf '%p/\\0'; find {r} -mindepth 1 \\( -type d \\( {prune} \\) -prune \\) -o -type d -newermt @{t} -printf '%p/\\0' -o -type f -newermt @{t} -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e",
+        t = secs_arg(since),
         r = sh(root)
     ))
 }
@@ -292,7 +293,7 @@ mod tests {
         assert_eq!(list_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; cd -- '/x' || exit 1; for f in * .[!.]* ..?*; do [ -e "$f" ] || [ -L "$f" ] || continue; if [ -d "$f" ]; then printf 'd\000'; else printf 'f\000'; fi; printf '%s\000' "$f"; done"##);
         assert_eq!(stamp_script("/x"), r##"printf '%s\n' SAFYRE-BEGIN; f='/x'; if [ -e "$f" ] || [ -L "$f" ]; then stat -L -c '%.9Y %s' -- "$f" 2>/dev/null || stat -L -c '%Y %s' -- "$f"; fi"##);
         let since = Stamp { mtime_ns: 1_700_000_000_123_456_789, size: 0 };
-        assert_eq!(changed_script("/x", since), r##"printf '%s\n' SAFYRE-BEGIN; [ -d '/x' ] && [ -r '/x' ] && [ -x '/x' ] || exit 1; date +%s.%N; find '/x' -mindepth 1 \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e"##);
+        assert_eq!(changed_script("/x", since), r##"printf '%s\n' SAFYRE-BEGIN; [ -d '/x' ] && [ -r '/x' ] && [ -x '/x' ] || exit 1; date +%s.%N; find '/x' -maxdepth 0 -newermt @1700000000.123456789 -printf '%p/\0'; find '/x' -mindepth 1 \( -type d \( -name '.git' -o -name 'node_modules' -o -name '__pycache__' -o -name '.venv' -o -name 'dist' -o -name 'build' \) -prune \) -o -type d -newermt @1700000000.123456789 -printf '%p/\0' -o -type f -newermt @1700000000.123456789 -print0 2>/dev/null; e=$?; [ $e -le 1 ] || exit $e"##);
     }
 
     #[test]
@@ -417,7 +418,7 @@ mod tests {
         let fs = RemoteFs::with_runner(LocalSh::default());
         let r = root.to_string_lossy().into_owned();
         let (c, _) = fs.changed_since(&r, Stamp { mtime_ns: 0, size: 0 }).unwrap();
-        assert_eq!(c, vec![format!("{r}/src/a.rs")]);
+        assert_eq!(c, vec![format!("{r}/"), format!("{r}/src/"), format!("{r}/src/a.rs")]);
         assert!(fs.changed_since(&format!("{r}/missing"), Stamp { mtime_ns: 0, size: 0 }).is_err());
     }
 
@@ -441,7 +442,8 @@ mod tests {
         assert_eq!(fs.read(&format!("{d}/a")).unwrap().text, "hi");
         assert_eq!(fs.write(&format!("{d}/b"), b"x").unwrap().size, 1);
         assert!(fs.stamp(&format!("{d}/a")).unwrap().is_some());
-        assert!(fs.changed_since(&d, Stamp { mtime_ns: 0, size: 0 }).unwrap().0.len() == 2);
+        // a, b and the folder itself
+        assert!(fs.changed_since(&d, Stamp { mtime_ns: 0, size: 0 }).unwrap().0.len() == 3);
     }
 
     #[test]
@@ -467,14 +469,14 @@ mod tests {
         std::fs::write(r.join("node_modules/b.js"), "b").unwrap();
         // the returned stamp is 1 s behind the clock, so age the files first
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
-        for f in ["src/a rs", "node_modules/b.js"] {
-            std::fs::File::options().write(true).open(r.join(f)).unwrap().set_modified(old).unwrap();
+        for f in ["src/a rs", "node_modules/b.js", "src", "node_modules", ""] {
+            std::fs::File::open(r.join(f)).unwrap().set_modified(old).unwrap();
         }
         let fs = RemoteFs::with_runner(LocalSh::default());
         let root = r.to_string_lossy().into_owned();
         let zero = Stamp { mtime_ns: 0, size: 0 };
         let (c, newest) = fs.changed_since(&root, zero).unwrap();
-        assert_eq!(c, vec![format!("{root}/src/a rs")]);
+        assert_eq!(c, vec![format!("{root}/"), format!("{root}/src/"), format!("{root}/src/a rs")]);
         let (c2, _) = fs.changed_since(&root, newest).unwrap();
         assert!(c2.is_empty());
     }
@@ -583,16 +585,17 @@ mod tests {
         fs.write(&format!("{d}/node_modules/x.js"), b"x").unwrap();
         fs.write(&format!("{d}/.git/HEAD"), b"x").unwrap();
         // the returned stamp is 1 s behind the clock, so age the files first
-        conn.run(&format!("touch -d '30 seconds ago' {d}/src/a\\ b.rs {d}/node_modules/x.js {d}/.git/HEAD"), None).unwrap();
+        conn.run(&format!("touch -d '30 seconds ago' {d}/src/a\\ b.rs {d}/node_modules/x.js {d}/.git/HEAD {d}/src {d}/node_modules {d}/.git {d}"), None).unwrap();
         let zero = Stamp { mtime_ns: 0, size: 0 };
         let (c, now) = fs.changed_since(&d, zero).unwrap();
-        assert_eq!(c, vec![format!("{d}/src/a b.rs")]);
+        assert_eq!(c, vec![format!("{d}/"), format!("{d}/src/"), format!("{d}/src/a b.rs")]);
         let (c2, now2) = fs.changed_since(&d, now).unwrap();
         assert!(c2.is_empty(), "{c2:?}");
         assert!(now2 >= now);
         conn.run("sleep 0.05", None).unwrap();
         fs.write(&format!("{d}/src/c.rs"), b"c").unwrap();
         let (c3, _) = fs.changed_since(&d, now2).unwrap();
-        assert_eq!(c3, vec![format!("{d}/src/c.rs")]);
+        // a new file: its folder's list changed too
+        assert_eq!(c3, vec![format!("{d}/src/"), format!("{d}/src/c.rs")]);
     }
 }

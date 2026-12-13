@@ -9,7 +9,9 @@ use crate::keys::{self, Mods, Shortcut};
 use crate::location::Location;
 use crate::projects::{Panes, Project, Store};
 use crate::recovery::Recovery;
+use crate::ssh::Conn;
 use crate::tree::{FileTree, under};
+use crate::watch::{Status, Watcher};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -118,6 +120,10 @@ struct Inner {
     run: gtk::Button,
     preview: gtk::Button,
     note: gtk::Label,
+    /// Shown when a server needs signing in again and the sign-in drop was closed.
+    sign_in: gtk::Button,
+    /// Follows outside changes while the window is open.
+    watcher: RefCell<Option<Watcher>>,
     panes: RefCell<Panes>,
     /// main / outer got their saved size once the window had a size.
     placed: [Cell<bool>; 2],
@@ -170,9 +176,12 @@ impl ProjectWindow {
         let note = gtk::Label::new(None);
         note.add_css_class("dim");
         note.set_visible(false);
-        note.set_hexpand(true);
         note.set_xalign(0.0);
         header.append(&note);
+        let sign_in = gtk::Button::with_label("Sign in…");
+        sign_in.add_css_class("bead");
+        sign_in.set_visible(false);
+        header.append(&sign_in);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         header.append(&spacer);
@@ -247,6 +256,8 @@ impl ProjectWindow {
                 run,
                 preview,
                 note,
+                sign_in,
+                watcher: RefCell::new(None),
                 panes: RefCell::new(project.panes.clone()),
                 placed: [Cell::new(false), Cell::new(false)],
                 claude: Cell::new(claude_on_path()),
@@ -266,6 +277,7 @@ impl ProjectWindow {
         me.show_panes();
         me.wire(&editor_stack);
         me.restore_tabs(project, &root);
+        me.watch(app, &root);
         OPEN.with(|o| o.borrow_mut().push(me.clone()));
         me
     }
@@ -327,6 +339,11 @@ impl ProjectWindow {
         self.inner.note.set_text(text.unwrap_or(""));
     }
 
+    /// The header note showing now, if any.
+    pub fn note(&self) -> Option<String> {
+        self.inner.note.is_visible().then(|| self.inner.note.text().to_string())
+    }
+
     pub fn shown(&self, pane: Pane) -> bool {
         self.inner.panes.borrow().shown[pane as usize]
     }
@@ -384,6 +401,51 @@ impl ProjectWindow {
     }
 
     // ---- inside ----
+
+    /// Follow outside changes: monitors here, polling on a server.
+    fn watch(&self, app: &gtk::Application, root: &str) {
+        let i = &self.inner;
+        let w = match &i.loc {
+            Location::Local(_) => Watcher::local(root, i.fs.clone(), i.tabs.clone(), i.tree.clone()),
+            Location::Remote { host, .. } => {
+                let me = Rc::downgrade(&self.inner);
+                let conn = Conn::new(host);
+                let host = host.clone();
+                let on_status = move |s: Status| {
+                    let Some(inner) = me.upgrade() else { return };
+                    let w = ProjectWindow { inner };
+                    match s {
+                        Status::Fine => w.set_note(None),
+                        Status::Reconnecting => w.set_note(Some("Reconnecting…")),
+                        Status::SignedOut => w.set_note(Some(&format!("Not connected to {host}"))),
+                    }
+                    w.inner.sign_in.set_visible(s == Status::SignedOut);
+                };
+                Watcher::remote(app, conn, root, i.fs.clone(), i.tabs.clone(), i.tree.clone(), on_status)
+            }
+        };
+        *i.watcher.borrow_mut() = Some(w);
+        let me = Rc::downgrade(&self.inner);
+        i.sign_in.connect_clicked(move |_| {
+            if let Some(inner) = me.upgrade()
+                && let Some(w) = inner.watcher.borrow().as_ref()
+            {
+                w.sign_in();
+            }
+        });
+    }
+
+    /// Whether the window follows outside changes by polling (servers, huge
+    /// local projects) rather than file monitors. None once closed.
+    pub fn watch_polling(&self) -> Option<bool> {
+        self.inner.watcher.borrow().as_ref().map(Watcher::polling)
+    }
+
+    fn stop_watching(&self) {
+        if let Some(w) = self.inner.watcher.borrow_mut().take() {
+            w.stop();
+        }
+    }
 
     fn show_panes(&self) {
         let i = &self.inner;
@@ -463,6 +525,7 @@ impl ProjectWindow {
                 // The registry holds the window, so `destroy` alone never comes:
                 // leave it now, or opening the project again finds a dead window.
                 OPEN.with(|o| o.borrow_mut().retain(|w| !Rc::ptr_eq(&w.inner, &inner)));
+                ProjectWindow { inner }.stop_watching();
             }
             r
         });
@@ -470,6 +533,7 @@ impl ProjectWindow {
         i.window.connect_destroy(move |_| {
             if let Some(inner) = me.upgrade() {
                 OPEN.with(|o| o.borrow_mut().retain(|w| !Rc::ptr_eq(&w.inner, &inner)));
+                ProjectWindow { inner }.stop_watching();
             }
         });
     }

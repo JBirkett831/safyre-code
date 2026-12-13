@@ -47,6 +47,10 @@ pub trait ProjectFs {
     fn create_dir(&self, path: &str) -> Result<()>;
     fn rename(&self, from: &str, to: &str) -> Result<()>;
     fn remove(&self, path: &str) -> Result<()>;
+    /// Files under `root` (skip-list folders left out) modified after
+    /// `since`, and folders (`root` included) whose list of entries changed,
+    /// written with a trailing `/`. Sorted. The stamp is the `since` for the
+    /// next call; a change may be reported twice, never missed.
     fn changed_since(&self, root: &str, since: Stamp) -> Result<(Vec<String>, Stamp)>;
     fn stamp(&self, path: &str) -> Result<Option<Stamp>>;
 }

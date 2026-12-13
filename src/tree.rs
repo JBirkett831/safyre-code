@@ -184,6 +184,19 @@ impl FileTree {
                 asking: Cell::new(None),
             }),
         };
+        // The popovers belong to the list for good, never to a row: a refresh
+        // (an outside change, a rename) can free a row while its popover is
+        // still open, and GTK then frees the popover under us.
+        me.inner.menu.set_parent(&me.inner.list);
+        me.inner.name_pop.set_parent(&me.inner.list);
+        let (menu, name_pop) = (me.inner.menu.downgrade(), me.inner.name_pop.downgrade());
+        me.inner.list.connect_destroy(move |_| {
+            for p in [menu.upgrade(), name_pop.upgrade()].into_iter().flatten() {
+                if p.parent().is_some() {
+                    p.unparent();
+                }
+            }
+        });
         me.wire(&buttons);
         me.refresh();
         me
@@ -225,15 +238,19 @@ impl FileTree {
         }
     }
 
-    /// Relist one folder now (after the tree's own create/rename/delete).
+    /// Relist one folder now if it is open (a closed one is relisted when
+    /// next opened). After the tree's own create/rename/delete, and outside
+    /// changes.
     pub fn refresh_dir(&self, dir: &str) {
         if dir.trim_end_matches('/') == self.inner.root.trim_end_matches('/') {
             self.load_root();
             return;
         }
-        let node = self.inner.dirs.borrow().get(dir).and_then(Weak::upgrade);
-        if let Some(n) = node {
-            self.load(&n);
+        let node = self.inner.dirs.borrow().get(dir.trim_end_matches('/')).and_then(Weak::upgrade);
+        match node {
+            Some(n) if n.expanded.get() => self.load(&n),
+            Some(n) => n.loaded.set(false),
+            None => {}
         }
     }
 
@@ -530,19 +547,25 @@ impl FileTree {
         });
     }
 
-    /// Right-click menu over `anchor` at (x, y). `on_row`: Rename/Delete too.
-    fn popup(&self, target: Target, on_row: bool, anchor: &impl IsA<gtk::Widget>, x: f64, y: f64) {
+    /// Right-click menu at (x, y) of `at` (a row or the list's scroller).
+    /// `on_row`: Rename/Delete too.
+    fn popup(&self, target: Target, on_row: bool, at: &impl IsA<gtk::Widget>, x: f64, y: f64) {
         self.show_status(None);
+        // one popup at a time (a name box still open would block the menu)
+        self.inner.name_pop.popdown();
         *self.inner.target.borrow_mut() = Some(target);
         for b in &self.inner.menu_row_only {
             b.set_visible(on_row);
         }
-        place(&self.inner.menu, anchor, x, y);
+        let p = at.compute_point(&self.inner.list, &gtk::graphene::Point::new(x as f32, y as f32));
+        let (x, y) = p.map_or((x, y), |p| (p.x() as f64, p.y() as f64));
+        point(&self.inner.menu, x, y);
         self.inner.menu.popup();
     }
 
     /// Open the right-click menu for `path` (None: the project folder) without
-    /// a mouse, e.g. from a key or a check.
+    /// a mouse, e.g. from a key or a check. Over the path's row when it shows,
+    /// as a right-click there would.
     pub fn show_menu(&self, path: Option<&str>) {
         let target = match path {
             Some(p) => {
@@ -551,8 +574,32 @@ impl FileTree {
             }
             None => Target { path: self.inner.root.clone(), is_dir: true },
         };
-        let list = self.inner.list.clone();
-        self.popup(target, path.is_some(), &list, 40.0, 24.0);
+        let row = path.and_then(|p| self.row_widget(p));
+        match row {
+            Some(ex) => self.popup(target, true, &ex, 40.0, 8.0),
+            None => {
+                let list = self.inner.list.clone();
+                self.popup(target, path.is_some(), &list, 40.0, 24.0);
+            }
+        }
+    }
+
+    /// The row showing `path` right now, if any.
+    fn row_widget(&self, path: &str) -> Option<gtk::TreeExpander> {
+        let mut todo = vec![self.inner.list.clone().upcast::<gtk::Widget>()];
+        while let Some(w) = todo.pop() {
+            if let Some(ex) = w.downcast_ref::<gtk::TreeExpander>()
+                && ex.list_row().and_then(|r| node_of(r.upcast_ref())).is_some_and(|n| n.path == path)
+            {
+                return Some(ex.clone());
+            }
+            let mut c = w.first_child();
+            while let Some(ch) = c {
+                c = ch.next_sibling();
+                todo.push(ch);
+            }
+        }
+        None
     }
 
     fn ask_name(&self, ask: Ask) {
@@ -568,9 +615,8 @@ impl FileTree {
         // the line stays (empty) so the box never changes size: some
         // compositors close a popup that resizes
         self.inner.name_error.set_text("");
-        let anchor = self.inner.menu.parent().unwrap_or_else(|| self.inner.list.clone().upcast());
         let rect = self.inner.menu.pointing_to().1;
-        place(&self.inner.name_pop, &anchor, rect.x() as f64, rect.y() as f64);
+        point(&self.inner.name_pop, rect.x() as f64, rect.y() as f64);
         self.inner.name_pop.popup();
         self.inner.name_entry.grab_focus();
         // select the name without its extension, as file managers do
@@ -605,14 +651,8 @@ fn load_weak(me: &Weak<Inner>, node: &Rc<Node>) {
     }
 }
 
-/// Point a popover at (x, y) of `anchor`, moving it there if needed.
-fn place(pop: &gtk::Popover, anchor: &impl IsA<gtk::Widget>, x: f64, y: f64) {
-    if pop.parent().as_ref() != Some(anchor.upcast_ref()) {
-        if pop.parent().is_some() {
-            pop.unparent();
-        }
-        pop.set_parent(anchor);
-    }
+/// Point a popover (its parent is the list) at (x, y) of the list.
+fn point(pop: &gtk::Popover, x: f64, y: f64) {
     pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
 }
 

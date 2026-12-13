@@ -2,8 +2,8 @@
 //! (or `host:/path` for a server project)
 //! Opens a local folder as a project with a throwaway project list and
 //! recovery store (`PROJECT_CHECK_DATA=<dir>`, default a temp folder), so
-//! closing and reopening shows what is remembered. A one-second check stands
-//! in for the file watcher (tree and open tabs follow outside changes).
+//! closing and reopening shows what is remembered. Outside changes come in
+//! through the window's own watcher.
 //!
 //! For checks without a keyboard or screen, `PROJECT_CHECK_CMDS=<dir>` reads
 //! `<dir>/cmd` (one command per line, then the file is removed):
@@ -15,6 +15,10 @@
 //!   expand <row text>     open a folder row, e.g. `expand src/`
 //!   edit <text>           type into the editor at the cursor
 //!   open <path> | size <files|terminal|claude> <px> | close
+//!   hold                  keep running after the window closes (to look at what is left)
+//!   windows               print the open windows' titles
+//!   glow                  print which lines of the tab in front glow right now
+//!   note                  print the header note (e.g. Reconnecting…) and whether it polls
 
 mod common;
 
@@ -60,18 +64,8 @@ fn main() -> glib::ExitCode {
             Location::Local(_) => Rc::new(LocalFs),
             Location::Remote { host, .. } => Rc::new(RemoteFs::new(Conn::new(host))),
         };
-        let w = ProjectWindow::open(app, &project, fs.clone(), shared);
+        let w = ProjectWindow::open(app, &project, fs, shared);
         w.tabs().connect_saved(|p| eprintln!("saved {p}"));
-        let w2 = w.clone();
-        glib::timeout_add_local(Duration::from_secs(1), move || {
-            w2.tree().refresh();
-            for p in w2.tabs().paths() {
-                if let Ok(d) = fs.stamp(&p) {
-                    w2.tabs().external(&p, d);
-                }
-            }
-            glib::ControlFlow::Continue
-        });
         commands(app, &w);
         w.present();
     });
@@ -123,6 +117,25 @@ fn commands(app: &gtk::Application, w: &ProjectWindow) {
                     w.set_pane_size(pane, px.parse().expect("px"));
                 }
                 "close" => w.close(),
+                "hold" => std::mem::forget(app.hold()),
+                "windows" => {
+                    let t: Vec<String> = gtk::Window::list_toplevels()
+                        .iter()
+                        .filter_map(|w| w.downcast_ref::<gtk::Window>().filter(|w| w.is_visible()).and_then(|w| w.title()))
+                        .map(|t| t.to_string())
+                        .collect();
+                    eprintln!("windows {t:?}");
+                }
+                "glow" => {
+                    let Some(v) = w.tabs().active_view() else { continue };
+                    let b = v.buffer();
+                    let lines: Vec<i32> = match b.tag_table().lookup("glow") {
+                        Some(tag) => (0..b.line_count()).filter(|l| b.iter_at_line(*l).is_some_and(|i| i.has_tag(&tag))).collect(),
+                        None => Vec::new(),
+                    };
+                    eprintln!("glow {:?} lines {lines:?}", w.tabs().active_path());
+                }
+                "note" => eprintln!("note {:?} polling {:?}", w.note(), w.watch_polling()),
                 _ => eprintln!("unknown command"),
             }
         }
