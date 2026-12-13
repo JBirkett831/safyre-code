@@ -406,11 +406,12 @@ fn panes(f: &Frame, bar: Rect, i: &ProjectInput, ask: Asked) -> (Panes, bool) {
     let ai_bead = if bead {
         let my = mid_top + mid_h / 2.0;
         let r = AI_BEAD_R;
-        let start = f.cx + f.safe.half_width_at(my - f.cy) - r;
+        let reach = r + AI_BEAD_GLOW;
+        let start = f.cx + f.safe.half_width_at(my - f.cy) - reach;
         let found = (0..=f.steps(0.0))
             .map(|k| start - k as f64)
             .take_while(|&x| x - r >= code_x + code_w)
-            .find(|&x| mid_h >= 2.0 * r && f.safe.holds(x - f.cx, my - f.cy, r));
+            .find(|&x| mid_h >= 2.0 * r && f.safe.holds(x - f.cx, my - f.cy, reach));
         fits &= found.is_some();
         found.map(|x| Circle { x, y: my, r })
     } else {
@@ -903,13 +904,11 @@ mod tests {
 
     #[test]
     fn bead_glow_stays_inside_the_drop() {
-        for n in [2.0, 3.0, 4.0] {
-            let o = Outline { a: 600.0, b: 390.0, n };
+        for (a, b, n) in [(600.0, 390.0, 2.0), (600.0, 390.0, 3.0), (600.0, 390.0, 4.0), (600.0, 300.0, 2.0)] {
+            let o = Outline { a, b, n };
             let bead = project(&ProjectInput { ai: AiState::Minimized, ..input(o) }).ai_bead.expect("bead");
-            // the circle plus its glow is inside the outline itself (margin 0)
-            let edge = Outline { a: o.a + MARGIN, ..o };
-            let edge = Outline { b: o.b + MARGIN, ..edge };
-            assert!(inside(&edge, W, H, bead.x, bead.y, bead.r + AI_BEAD_GLOW), "{n}: {bead:?}");
+            // the circle plus its shadow/glow lies inside the outline shrunk by MARGIN
+            assert!(inside(&o, W, H, bead.x, bead.y, bead.r + AI_BEAD_GLOW), "{o:?}: {bead:?}");
         }
     }
 
